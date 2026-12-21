@@ -345,6 +345,14 @@ function stationHistory(r,mine){
 }
 
 
+const stationPurpose={
+  Conductor:'Assigns tasks and checks both verdicts before closing a stage.',
+  Builder:'Builds the service and integrates the upgrade policy.',
+  Optimizer:'Designs the rule that picks which upgrades to apply.',
+  Verifier:'Checks each build against the stage requirements.',
+  Evaluator:'Measures remaining risk and response time under load.'
+};
+
 // The clock and cycle are authoritative. Never carry a verdict between revisions.
 function inspectWork(e,seat){
   const c=cycle(),stage=stages[c.s-1],focus=seat>=0;
@@ -457,7 +465,7 @@ function inspectWork(e,seat){
   const back=focus?'<button class="link dismissSheet" title="All stations" aria-label="All stations" data-action="follow">×</button>':`<button class="link" data-seat="${r}">Inspect ↗</button>`;
   return `<div class="traceStation sheet" data-event="${idx}" data-pin="sheet-${r}">
     <div class="row"><h2><span>${two(r+1)}</span>${actorName}</h2>${back}</div>
-    <div class="paperBody"><p class="rolePurpose">${esc(roles[r].desc)}</p>${body}</div>
+    <div class="paperBody"><p class="rolePurpose">${esc(stationPurpose[actorName]||roles[r].desc)}</p>${body}</div>
     ${book||letter||tail?`<div class="sheetActions">${book}${letter}${tail}</div>`:''}
     ${activity(r)}
     ${stationHistory(r,mine)}

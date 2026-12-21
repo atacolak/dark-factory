@@ -2,15 +2,16 @@ function startPlaying(replay){
   return (!location.hash||['repair','run','resume'].includes(replay))&&!embedded&&motionOK()&&!options.has('agents');
 }
 // The goal belongs to the stage. The event strip follows the replay clock.
-const stageQuestions=[
-  'Which patches cut the most risk?',
-  'Where does the fleet need attention?',
-  'Which upgrades work together?',
-  'What changes when reports arrive late?'
+const stagePrompts=[
+  {question:'Which patches cut the most risk?',goal:'Build a service that picks the most effective security updates for today’s limited maintenance slots.'},
+  {question:'Where does the fleet need attention?',goal:'Show risk across the fleet in a dashboard and group shared upgrades across four versioning systems.'},
+  {question:'Which upgrades work together?',goal:'Resolve package dependencies and show which systems were at risk on any past day.'},
+  {question:'What changes when reports arrive late?',goal:'Update risk estimates when scans arrive late, advisories change or planned upgrades never happen.'}
 ];
 function storyTitle(e){
-  setCopy($('scene'),stageQuestions[e.s-1]);
-  setCopy($('goal'),stages[e.s-1].desc);
+  const prompt=stagePrompts[e.s-1];
+  setCopy($('scene'),prompt.question);
+  setCopy($('goal'),prompt.goal);
 }
 // Reuse the player's station selection. Each camera turn also rebuilds the
 // transfers and their SVG elements, even when the record hasn't changed.

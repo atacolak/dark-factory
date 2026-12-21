@@ -13,21 +13,21 @@ def compress(s):return json.dumps(s,separators=(',',':'),ensure_ascii=False).rep
 def pack(s):return base64.b64encode(s).decode()
 roles=[]
 for name,job,desc in [
-    ('Conductor','Coordination','Assigns tasks and checks both verdicts before closing a stage.'),
-    ('Builder','Implementation','Builds the service and integrates the upgrade policy.'),
-    ('Optimizer','Policy search','Designs the rule that picks which upgrades to apply.'),
-    ('Verifier','Correctness','Checks each build against the stage requirements.'),
-    ('Evaluator','Performance','Measures remaining risk and response time under load.')]:
+    ('Conductor','Coordination','Assign the work, keep the stage ledger and close a build only when the evidence agrees.'),
+    ('Builder','Implementation','Own the runnable service and integrate the policy through a stable interface.'),
+    ('Optimizer','Policy search','Reduce the loss from delayed upgrades. Hand the decision module to the Builder.'),
+    ('Verifier','Correctness','Check each build against the spec. A working reference implementation can pass.'),
+    ('Evaluator','Performance','Test the objective on fresh quarters and time requests under load. Return a measured verdict.')]:
     doc=Path('../factory5/mandates/'+name.lower()+'.md').read_text()
     parts=re.split(r'^## (.*)\n',doc,flags=re.M)
     roles.append(dict(name=name,job=job,desc=desc,calls=int(re.search(name+r' (\d+)',readme).group(1)),
         mandate=[[t,b.strip()] for t,b in zip(parts[1::2],parts[2::2])],intro=parts[0].split('# '+name+'\n')[-1].strip()))
 stages=[]
 for i,(title,desc) in enumerate([
-    ('Daily patch plan','Build a service that picks the most effective security updates for today’s limited maintenance slots.'),
-    ('Operations dashboard','Show risk across the fleet in a dashboard and group shared upgrades across four versioning systems.'),
-    ('Dependency chains','Resolve package dependencies and show which systems were at risk on any past day.'),
-    ('Late evidence','Update risk estimates when scans arrive late, advisories change or planned upgrades never happen.')],1):
+    ('Daily patch plan','Track deployed packages, match advisories and pick upgrades that fit today’s maintenance slots.'),
+    ('Operations dashboard','Compare four version systems. Group shared upgrades and expose fleet status in a browser.'),
+    ('Dependency chains','Follow required packages through an upgrade and reconstruct earlier exposure states.'),
+    ('Late evidence','Reconcile amended advisories, late scans, accepted risk and upgrades that never landed.')],1):
     ledger=(D/f'product/factory/ledger-{i}.md').read_text()
     start=re.search(r'Stage started: .*T(\d\d:\d\d:\d\d)Z',ledger).group(1)
     end,sha=re.search(rf'^\| {i} \| (\d+:\d+:\d+) \|[^\n]+?\x60([0-9a-f]+)\x60',readme,re.M).groups()

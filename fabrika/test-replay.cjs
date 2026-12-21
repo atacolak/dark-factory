@@ -48,7 +48,7 @@ async function test() {
       assert(await page.evaluate(r=>{
         const purpose=document.querySelector('.rolePurpose'),task=document.querySelector('.paperBody h3');
         const feed=$('activity');
-        return seat===r&&purpose.innerText.trim()===roles[r].desc&&task.innerText.trim()&&+feed.dataset.role===r&&
+        return seat===r&&purpose.innerText.trim()===stationPurpose[roles[r].name]&&task.innerText.trim()&&+feed.dataset.role===r&&
           purpose.getBoundingClientRect().bottom<=task.getBoundingClientRect().top&&
           task.getBoundingClientRect().bottom<=feed.getBoundingClientRect().top;
       },role));
@@ -106,7 +106,7 @@ async function test() {
       let previews=0;
       for(const e of log){
         go(e.i);
-        if(!$('scene').textContent||$('goal').hidden||$('goal').textContent!==stages[e.s-1].desc)
+        if($('scene').textContent!==stagePrompts[e.s-1].question||$('goal').hidden||$('goal').textContent!==stagePrompts[e.s-1].goal)
           throw Error('Missing stage objective at '+e.i);
         if(all('#ports .port').length!==2*transfers.length)throw Error('Missing port at '+e.i);
         for(const [i,t] of transfers.entries()){

@@ -66,7 +66,7 @@ function explanation(e){
   }
 }
 function bars(){
-  const stagesHTML=stages.map((s,i)=>`<button data-stage="${i+1}" data-pin="stage-${i+1}" title="${esc(s.desc)}"><code>Stage ${i+1}</code><span>${cycleNames[i]}</span><small></small></button>`).join('');
+  const stagesHTML=stages.map((s,i)=>`<button data-stage="${i+1}" data-pin="stage-${i+1}" title="${esc(stagePrompts[i].goal)}"><code>Stage ${i+1}</code><span>${cycleNames[i]}</span><small></small></button>`).join('');
   $('stagebar').innerHTML=stagesHTML;
   $('laneNames').innerHTML=roles.map((r,i)=>`<button data-seat="${i}" aria-label="Inspect ${r.name}">${r.name}</button>`).join('');
   $('time').min=first;$('time').max=last;
