@@ -1151,8 +1151,15 @@ body.split{background:var(--fog)}
 #detail #evidence .pastEntry .tracePath{display:flex;gap:4px;flex-wrap:wrap}
 #detail #evidence .pastEntry .tracePath code{overflow-wrap:anywhere;white-space:normal}
 #detail #evidence .pastEntry .tracePath code:last-of-type{margin-left:auto}
-#detail #inspectorBack{display:block;position:sticky;top:0;margin:0 0 10px;padding:7px 0 10px;width:100%;background:var(--paper);font:14px Bold;text-align:left;border-bottom:1px solid var(--rim);z-index:3}
-#detail #inspectorBack:not([hidden])~#stationSheet{height:calc(100% - 46px)}
+/* Back shares the title line so the latest call stays above the timeline. */
+#detail #inspectorBack{display:block;position:relative;width:28px;height:30px;margin:0 0 -30px;padding:0;font:19px Bold;text-align:left;z-index:2}
+#detail #inspectorBack:hover{color:var(--accent)}
+#detail #inspectorBack:not([hidden])~#stationSheet .sheet{container-type:inline-size}
+#detail #inspectorBack:not([hidden])~#stationSheet .sheet>.row:first-child h2{padding-left:31px;font-size:clamp(22px,8cqi,36px)}
+#detail #inspectorBack:not([hidden])~#packagePreview .taskRoute{padding-left:31px}
+@media(min-width:801px) and (max-height:740px){
+  #app:has(#review:not([hidden])) #packagePreview[hidden]+#stationSheet #activity:not([hidden]){min-height:96px}
+}
 #detail:has(#taskMessage) #inspectorBack,#detail:has(.traceVersion) #inspectorBack{display:none}
 #detail .letterTop [data-dismiss]{padding:1px 5px 1px 0}
 #detail #taskMessage .letterTop b{font-size:16px}

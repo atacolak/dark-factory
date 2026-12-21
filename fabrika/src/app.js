@@ -410,7 +410,8 @@ function pauseBeforeHash(){
 // Navigation on the floor, a stage change or a scrub starts a new trail.
 function bindInspectorBack(){
   const detail=$('detail'),back=document.createElement('button'),stack=[];
-  back.id='inspectorBack';back.hidden=true;back.textContent='← Back';
+  back.id='inspectorBack';back.hidden=true;back.textContent='←';
+  back.title='Back';back.setAttribute('aria-label','Back');
   detail.prepend(back);
   const reset=()=>{stack.length=0;back.hidden=true};
   document.addEventListener('click',ev=>{

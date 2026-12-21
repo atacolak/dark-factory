@@ -150,6 +150,13 @@ async function test() {
     // Return to the same time from another station. Check the ledger against the archive.
     await page.evaluate(()=>{go(3,0);seek(7607)});
     await page.click('#ledger [data-seat="4"]');
+    // A visible Back action and the annotation bar must not push the latest activity under the clock.
+    const wasHidden=await page.evaluate(()=>{const x=$('review');const prev=x.hidden;x.hidden=false;return prev});
+    await page.setViewportSize({width:1280,height:720});
+    await page.evaluate(()=>go(3,0));
+    assert(await page.evaluate(()=>document.querySelector('.feedStream').getBoundingClientRect().bottom<=$('detail').getBoundingClientRect().bottom));
+    await page.evaluate(hidden=>{$('review').hidden=hidden;go(3,4)},wasHidden);
+    await page.setViewportSize({width:1440,height:900});
     await page.click('#inspectorBack');
     assert.deepEqual(await page.evaluate(()=>[seat,clock]),[0,7607]);
     assert.equal(await page.locator('.criterion.ledgerDone').count(),0);
