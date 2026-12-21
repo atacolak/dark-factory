@@ -3,25 +3,40 @@ const travel={
   '10':[.21,.48],'20':[.21,.48],'30':[.24,.56],'40':[.21,.61],
   '42':[.61,.78],'13':[.25,.775],'14':[.25,.775]
 };
-// All endpoints and segments come from the current floor. Only the
-// packaging changes. Keep the same tape and two marks through each press.
+// Chamfered, stackable case in the floor's own orthographic projection.
+// The lid and latch survive a reply. Its shell reflects the current record.
 function shapeParcel(p){
-  const build=p.e.k==='BUILD';
-  if(!build&&!p.reply)return;
-  const [left,right,lid]=p.node.querySelector('g[stroke]').children;
-  const [tape,mark]=p.node.querySelectorAll(':scope > path');
-  const h=build?14:11;
-  const v=(a,b,z)=>plane(a*nearX()-b*nearY(),a*nearX()+b*nearY(),z);
-  const [a,b,c,d]=[v(-8,-8,h),v(8,-8,h),v(8,8,h),v(-8,8,h)];
-  left.setAttribute('d',chain([d,c,v(8,8,0),v(-8,8,0)])+'Z');
-  right.setAttribute('d',chain([b,c,v(8,8,0),v(8,-8,0)])+'Z');
-  lid.setAttribute('d',chain([a,b,c,d])+'Z');
-  left.setAttribute('fill',build?'var(--accent)':'var(--ink)');
-  right.setAttribute('fill','var(--sub)');
-  lid.setAttribute('fill',build?'var(--ink)':'var(--paper)');
-  tape.setAttribute('d',chain([v(-8,0,h),v(8,0,h),v(8,0,2)]));
-  tape.setAttribute('stroke-width',6);
-  mark.setAttribute('transform',`translate(0,${(16-h)*.6*vertical()})`);
+  const ink='var(--ink)',paper='var(--paper)',accent='var(--accent)';
+  const warm=!p.reply||['BUILD','FAIL','FIX'].includes(p.e.k);
+  const shell=warm?accent:'var(--rim)';
+  const h=p.reply&&p.e.k!=='BUILD'?10.5:13;
+  const sx=nearX(),sy=nearY();
+  const point=([x,y,z])=>plane(x*sx-y*sy,x*sx+y*sy,z);
+  const face=(pts,color,stroke='none',width=.55)=>
+    `<path d="${chain(pts.map(point))}Z" fill="${color}" stroke="${stroke}" stroke-width="${width}"/>`;
+  const ring=(r,z)=>{
+    const a=r-1.15;
+    return [[-a,-r,z],[a,-r,z],[r,-a,z],[r,a,z],[a,r,z],[-a,r,z],[-r,a,z],[-r,-a,z]];
+  };
+  function layer(r,z,top,front,side){
+    const a=ring(r,z),b=ring(r,top);
+    return [2,3,4].map(i=>face([a[i],a[i+1],b[i+1],b[i]],i===4?front:side,ink,.45)).join('');
+  }
+  const label=(x,y,w,d,color)=>face([[x,y,h],[x+w,y,h],[x+w,y+d,h],[x,y+d,h]],color);
+  const latch=(x,z,w,d,color)=>face([[x,6.3,z],[x+w,6.3,z],[x+w,6.3,z+d],[x,6.3,z+d]],color);
+  const model=p.node.querySelector('g[stroke]');
+  p.node.querySelectorAll(':scope > path').forEach(el=>el.remove());
+  model.setAttribute('stroke-linejoin','round');
+  model.innerHTML=layer(6.6,0,2.2,ink,ink)+face(ring(6.6,2.2),'var(--shade)',ink)
+    +layer(6.3,2.2,h-2.2,shell,`color-mix(in srgb,${shell} 67%,${ink})`)
+    +[-4.45,4].map(x=>latch(x,2.6,.45,h-5.3,ink)).join('')
+    +latch(-2.6,h/2-.95,5.2,2,'var(--shade)')+latch(-2,h/2-.55,2.9,.9,ink)
+    +layer(6.6,h-2.2,h,'var(--fog)','var(--shade)')+face(ring(6.6,h),paper,ink,.65)
+    +label(-4.2,-3.1,8.4,6.2,'var(--fog)')+label(-3.55,-2.5,4.6,.55,ink)
+    +[-3.5,-2.56,-1.25,-.35].map((x,i)=>label(x,-.7,i===1 ? .8 : .46,3,ink)).join('')
+    +label(1.3,-.55,2.35,2.35,warm?accent:ink);
+  const shadow=p.node.querySelector('ellipse');
+  shadow.setAttribute('cy',2);shadow.setAttribute('rx',13);shadow.setAttribute('ry',11*camera.tilt);
 
   // Never consult a future result. Both recipient copies belong to the
   // recorded verdict, even when the Builder has a newer version in flight.
@@ -58,11 +73,6 @@ function setTravel(p,i){
   p.box=box;
   if(p.exit&&!p.reply)p.sibling=transfers.slice(0,i).find(q=>q.exit&&q.e===p.e&&q.from===p.from&&
     Math.hypot(q.exit.x-p.exit.x,q.exit.y-p.exit.y)<6);
-  if(p.copy){
-    p.tag.setAttribute('transform',p.delay>.2?'scale(.78)':'translate(0,-48) scale(.78)');
-  }else if(p.to===0&&p.from!==3){
-    p.tag.setAttribute('transform',p.from===4?'translate(50,-20)':'translate(0,-63)');
-  }
 }
 
 function railPort(p,k,incoming){
@@ -141,6 +151,17 @@ function lightRollers(dock,t){
 
 const railPosition=(p,at)=>ground(segment(p.points,p.railStart+(p.railEnd-p.railStart)*at));
 
+function dockPose(p,pos){
+  const incoming=p.entry&&(!p.exit||pos>=.5);
+  const {clip,x,y,ax,ay}=incoming?p.entry:p.exit;
+  const t=incoming?clamp((pos-.65)/.17,0,1):0,pull=t*t*(3-2*t);
+  const [px,py]=railPosition(p,pos+(1-pos)*pull);
+  const dx=px-x,dy=py-y;
+  const slide=incoming?24*pull:9*Math.max(0,1-pos/.09);
+  const u=ax*slide,v=ay*slide;
+  return {clip,dx,dy,u,v,px,py,pull};
+}
+
 // The door's movement is schematic. A notice uses the existing display
 // interval and never creates work or advances a reply.
 function atDock(p,at){
@@ -149,13 +170,8 @@ function atDock(p,at){
   const pos=clamp((at-p.delay)/(1-p.delay),0,1);
   lightRollers(p.exit,1-pos/.13);
   lightRollers(p.entry,(pos-.67)/.14);
-  const incoming=p.entry&&(!p.exit||pos>=.5);
-  const {clip,x,y,ax,ay}=incoming?p.entry:p.exit;
-  const t=incoming?clamp((pos-.65)/.17,0,1):0,pull=t*t*(3-2*t);
-  const [px,py]=railPosition(p,pos+(1-pos)*pull);
-  const dx=px-x,dy=py-y;
-  const slide=incoming?24*pull:9*Math.max(0,1-pos/.09);
-  const u=ax*slide,v=ay*slide;
+  p.pos=pos;
+  const {clip,dx,dy,u,v,px,py,pull}=dockPose(p,pos);
   const show=p.copy?clamp(pos/.04,0,1):1;
   const label=show*clamp(1-2.2*pull,0,1);
   p.node.style.pointerEvents=show?'':'none';
@@ -169,76 +185,305 @@ function atDock(p,at){
   return [px,py];
 }
 
-// Only tint the existing machine faces. Keep outlines, type, the rails
-// and deck untouched, including in a rotated or exploded view.
-function warmUnit(m){
-  const unit=m.querySelector('.unit');
-  unit.classList.add('motionHot');
-  for(const face of unit.querySelectorAll('[fill^="var("]')){
-    const base=face.getAttribute('fill');
-    const weight=base==='var(--ink)'?96:base==='var(--sub)'?78:base==='var(--paper)'?24:51;
-    face.style.fill=`color-mix(in srgb,var(--accent) calc(var(--load,0) * ${weight}%),${base})`;
+// Refinish the existing belt strokes in place. Keep the map's path data.
+function finishBelts(){
+  const belts=$('belts'),base=belts.previousElementSibling;
+  if(!base.dataset.rollers){
+    base.dataset.rollers='1';
+    base.style.filter='drop-shadow(0 1.6px 0 var(--rim)) drop-shadow(0 2px 0 var(--ink)) drop-shadow(0 3px 2px #0002)';
+    for(const el of base.children){
+      if(el.hasAttribute('stroke-dasharray')){
+        el.style.strokeWidth=15;el.style.strokeDasharray='4.85 1.15';
+        el.style.stroke='color-mix(in srgb,var(--ink) 31%,var(--paper))';
+      }else if(el.getAttribute('stroke')==='var(--ink)')el.style.strokeWidth=19;
+      else {el.style.strokeWidth=15;el.style.stroke='var(--sub)'}
+    }
   }
+  for(const line of belts.children){
+    line.style.animation='none';
+    line.style.strokeDasharray='2 34';
+    line.style.strokeWidth=2.2;
+  }
+}
+
+// Glass is a dark band capped in paper with light mullions. Light only
+// those panes, individual louvres and the existing instruments.
+function warmUnit(m){
+  const unit=m.querySelector('.unit'),role=+m.dataset.seat;
+  unit.classList.add('motionHot');
+  const lamp=(el,prop)=>{
+    const base=el.getAttribute(prop);
+    el.style[prop]=`color-mix(in srgb,var(--accent) calc(var(--load,0) * 100%),${base})`;
+    el.classList.add('motionLamp');
+  };
+  if(role<2){
+    for(const pane of unit.querySelectorAll(':scope > path[fill="var(--sub)"]')){
+      const front=pane.previousElementSibling,cap=pane.nextElementSibling;
+      if(front?.getAttribute('fill')==='var(--ink)'&&cap?.nextElementSibling?.getAttribute('stroke')==='var(--fog)'){
+        lamp(front,'fill');lamp(pane,'fill');
+      }
+      if(role===1&&cap?.getAttribute('stroke')==='var(--fog)'){
+        for(let slat=cap;slat?.getAttribute('stroke')==='var(--fog)';slat=slat.nextElementSibling)lamp(slat,'stroke');
+      }
+    }
+    if(role===0){
+      const beacon=unit.querySelector('circle[fill="currentColor"]');
+      beacon.classList.add('motionLamp');beacon.style.fill='var(--accent)';
+    }
+  }
+  if(role===4)for(const el of unit.querySelectorAll('path[stroke="var(--paper)"]'))lamp(el,'stroke');
   return unit;
 }
 
-// Echo the machine's stroke along its existing footprint, even when the
-// camera hides the front. Everything is sampled from the same work interval.
-function machineStroke(p,phase){
-  const wave=Math.sin(Math.PI*phase);
-  if(p.rim){
-    p.rim.setAttribute('opacity',Math.min(1,wave*3));
-    p.rim.setAttribute('stroke-dashoffset',-phase*100);
-  }
-  if(p.roof){
-    p.roof.forEach((faces,i)=>{
-      const local=clamp((phase-i*.18)/.64,0,1);
-      const heat=phase?Math.max(.5*phase,Math.sin(Math.PI*local)):0;
-      for(const panel of faces){
-        panel.style.fill=heat>.01?`color-mix(in srgb,var(--accent) ${heat*100}%,${panel.getAttribute('fill')})`:'';
-      }
-    });
-  }
-  const el=p.device;
-  if(!el)return;
-  if(p.to===0){
-    el.style.transform=`scale(${.3+3*phase})`;
-    el.style.opacity=phase>0?1-phase:0;
-  }else{
-    const lift=p.to===1?5-12*wave:-12+24*phase;
-    el.style.transform=`translateY(${lift*vertical()}px)`;
-    el.style.opacity=Math.min(1,5*wave);
-  }
-}
 function setStroke(p,m){
   p.unit=warmUnit(m);
-  if(p.to===0)return;
-  const rim=m.querySelector('.halo').cloneNode(false);
-  rim.setAttribute('class','motionRim');
-  rim.setAttribute('pathLength','100');
-  rim.setAttribute('stroke-width','4.8');
-  rim.setAttribute('stroke-linecap','round');
-  rim.setAttribute('stroke-dasharray','42 8');
-  rim.setAttribute('opacity','0');
-  m.querySelector('.halo').after(rim);
-  p.rim=rim;
+  const tubes=[...p.unit.querySelectorAll(':scope > g[transform]')];
   if(p.to===1){
-    // Pair the three pitched panels with their visible louvres. The
-    // drawing omits the louvres when the camera looks from behind.
-    const faces=(fill,line)=>[...m.querySelectorAll(`.unit > path[fill="var(--${fill})"]`)]
-      .filter(el=>el.nextElementSibling?.getAttribute('stroke')===`var(--${line})`);
-    const panels=faces('paper','shade'),vents=faces('sub','fog');
-    if(panels.length!==3)return;
-    p.roof=panels.map((panel,i)=>vents.length===3?[panel,vents[i]]:[panel]);
-    if(nearX()<0)p.roof.reverse();
+    // Emit at the two projected chimney mouths, behind the roof when occluded.
+    p.smoke=[];
+    for(const cap of [tubes[2],tubes[5]]){
+      if(!cap)continue;
+      for(let i=0;i<5;i++){
+        const puff=document.createElementNS(cap.namespaceURI,'circle');
+        puff.setAttribute('class','motionSmoke');
+        puff.setAttribute('fill','var(--accent)');puff.setAttribute('stroke','none');
+        puff.setAttribute('pointer-events','none');
+        cap.append(puff);p.smoke.push(puff);
+      }
+    }
+  }
+  if(p.to===2&&tubes.length===21){
+    // Each cylinder has a barrel, four rings, head and cap.
+    p.pistons=[0,1,2].map(i=>tubes.slice(i*7,i*7+7));
+    if(nearX()<0)p.pistons.reverse();
+    for(const parts of p.pistons)for(const part of parts)part.classList.add('motionPiston');
   }
 }
+
+// Sample a repeating movement from the player, including Story's holds.
+// No animation timer or remembered frame to drift on pauses and seeks.
+let storyOffset=0;
+function machineStroke(p,seconds){
+  const phase=(seconds/2.4)%1;
+  p.smoke?.forEach((puff,i)=>{
+    const t=(seconds/1.85+i*.2+(i>=5 ? .11 : 0))%1;
+    const x=t*(10+6*Math.sin(5*i+4*t)),y=-(1+t*38)*vertical();
+    puff.setAttribute('cx',x);puff.setAttribute('cy',y);
+    puff.setAttribute('r',2.6+t*6.5);
+    puff.setAttribute('opacity',Math.min(1,10*t)*(1-t)**1.4*.85);
+  });
+  p.pistons?.forEach((parts,i)=>{
+    const t=(phase+1-i*.2)%1;
+    const pressure=Math.sin(Math.PI*t)**2;
+    const depth=(8+i*3)*pressure,travel=depth*vertical();
+    parts.forEach((part,k)=>{
+      const y=travel*(k>4||k===0?1:(k-1)/4);
+      part.style.translate=`0px ${y}px`;
+      if(k===0)for(const wall of part.querySelectorAll('path'))wall.style.scale=`1 ${1-depth/(29+i*9)}`;
+    });
+    parts[6].lastElementChild.style.fill=`color-mix(in srgb,var(--accent) ${100*pressure}%,var(--paper))`;
+  });
+  if(p.device){
+    p.device.style.transform=`translateY(${-10*Math.cos(2*Math.PI*phase)*vertical()}px)`;
+    p.device.style.opacity=.9;
+  }
+}
+
+// Keep the two outbound labels on opposite sides of the shared rail.
+// Measure once per projection, in the same SVG units as the cargo.
+let captionBounds=[];
+function prepareLabels(){
+  captionBounds=all('.machine .caption').map(el=>{
+    const {e,f}=el.transform.baseVal[0].matrix;
+    const {x,y,width,height}=el.getBBox();
+    return [e+x+width/2,f+y+height/2,width/2,height/2];
+  });
+  for(const p of transfers){
+    const {x,y,width,height}=p.node.querySelector('g[stroke]').getBBox();
+    p.crate=[x+width/2,y+height/2,width/2,height/2];
+    const rect=p.tag.querySelector('rect');
+    const scale=p.copy&&p.box ? .78 : 1;
+    const w=rect.width.baseVal.value*scale/2,h=rect.height.baseVal.value*scale/2;
+    const mid=rect.y.baseVal.value*scale+h;
+    // Stable preferences by direction keep labels from swapping sides
+    // when the faster package overtakes another at a fork.
+    const [dx,dy]={
+      '01':[26,25], '02':[34,-43], '03':[-24,25],
+      '10':[p.e.k==='BUILD'?-w-10:-w-20,16], '13':[-24,-42],
+      '20':[-w-30,-8], '40':[-21,48]
+    }[''+p.from+p.to]||[0,mid-(p.copy&&p.delay<=.2?48:0)];
+    p.plate={w,h,mid,dx,dy,scale};
+  }
+  for(const p of transfers){
+    // Move the hit target with the drawing, keeping its shadow on the rail.
+    p.shadow=p.node.querySelector('ellipse');
+    p.art=document.createElementNS(p.node.namespaceURI,'g');
+    p.art.append(...Array.from(p.node.children).filter(el=>el!==p.tag&&el.localName!=='title'));
+    p.tag.before(p.art);
+    const line=document.createElementNS(p.node.namespaceURI,'path');
+    line.setAttribute('stroke','var(--sub)');
+    line.setAttribute('pointer-events','none');
+    p.node.querySelector('title').after(line);
+    p.leader=line;
+  }
+}
+
+// Find the blocked part of the existing projected route. Sampling the
+// drawing fraction includes bends and the door pull without a second clock.
+function jumpAcross(a,others){
+  const p=a.p;
+  const traffic=others.filter(b=>b.p.from!==p.from);
+  if(!traffic.length)return;
+  // The door has drawn the case completely inside at .82.
+  p.steps??=Array.from({length:83},(_,i)=>{
+    const {px,py,u,v}=dockPose(p,i/100);
+    return [px-u,py-v];
+  });
+  const [cx,cy]=p.crate;
+  let lo,hi,top;
+  for(let i=0;i<p.steps.length;i++){
+    const [x,y]=p.steps[i];
+    const hit=traffic.find(b=>Math.abs(x+cx*a.s-b.p.cx)<a.w+b.w+3&&Math.abs(y+cy*a.s-b.p.cy)<a.h+b.h+3);
+    if(!hit)continue;
+    if(lo==null||i-hi>5){
+      if(hi!=null&&p.pos*100<=hi+1)break;
+      lo=i;top=Infinity;
+    }
+    hi=i;top=Math.min(top,hit.p.cy-hit.h);
+  }
+  if(lo==null)return;
+  const start=Math.max(0,(lo-1)/100),end=Math.min(1,(hi+1)/100);
+  if(p.pos<=start||p.pos>=end)return;
+  const mid=(start+end)/2,half=(end-start)/2;
+  const t=clamp((p.pos-mid)/Math.min(half,.36/storyTime(log[idx])),-1,1);
+  const pos=mid+half*clamp(t*1.5,-1,1);
+  const {px,py,u,v}=dockPose(p,pos);
+  const x=px-u+cx*a.s,y=py-v+cy*a.s;
+  a.dx+=x-p.cx;a.dy+=y-p.cy;
+  p.cx=x;p.cy=y;
+  a.rise=Math.max(32,y+a.h+12-top)*(1-t*t);
+}
+
+// Keep parallel traffic in line on the shared part of the belt. A faster
+// parcel crosses the gap in a short arc. Only its artwork leaves the belt.
+function separateParcels(){
+  const visible=[];
+  for(const p of transfers){
+    const {e,f}=p.node.transform.baseVal[0].matrix;
+    const box=p.box?.transform.baseVal[0]?.matrix;
+    const [x,y,w,h]=p.crate,s=p.box?.transform.baseVal[1]?.matrix.a??1;
+    p.cx=e+(box?.e??0)+x*s;p.cy=f+(box?.f??0)+y*s;
+    p.shift=p.slide=0;
+    if(p.node.style.opacity==='0'||p.box?.style.opacity==='0'){
+      // The transparent inspection target stays at the door after landing.
+      p.art.removeAttribute('transform');
+      p.shadow.removeAttribute('transform');
+      p.shadow.setAttribute('opacity',.16);
+      continue;
+    }
+    visible.push({p,w:w*s,h:h*s,s,dx:0,dy:0,rise:0});
+  }
+  visible.sort((a,b)=>Number(a.p.to===0)-Number(b.p.to===0)||a.p.e.i-b.p.e.i);
+  for(const [i,a] of visible.entries()){
+    const p=a.p;
+    for(const b of visible.slice(i+1)){
+      const q=b.p;
+      if(p.from!==q.from||!p.exit||!q.exit)continue;
+      const {ax,ay,x,y}=p.exit;
+      if(Math.hypot(x-q.exit.x,y-q.exit.y)>6)continue;
+      const length=Math.hypot(ax,ay),u=ax/length,v=ay/length;
+      const dx=q.cx-p.cx,dy=q.cy-p.cy;
+      const d=dx*u+dy*v;
+      const span=Math.min((a.w+b.w+2)/Math.abs(u),(a.h+b.h+2)/Math.abs(v));
+      if(Math.abs(d)>=span||Math.abs(dx*v-dy*u)>5)continue;
+      const t=clamp(d/2,-1,1);
+      const gap=span*clamp(t*1.5,-1,1)-d;
+      const room=Math.max(0,(q.cx-x)*u+(q.cy-y)*v);
+      const trail=Math.max(0,-gap-room);
+      const lead=gap+trail;
+      a.dx+=trail*u;a.dy+=trail*v;
+      b.dx+=lead*u;b.dy+=lead*v;
+      b.rise=(a.h+b.h+4+span*Math.abs(v))*(1-t*t);
+    }
+  }
+  for(const a of visible){a.p.cx+=a.dx;a.p.cy+=a.dy}
+  // A returning case clears the whole group in one hop. Compute the arc
+  // from current projections, so repeat, pause and seek need no history.
+  for(const [i,a] of visible.entries()){
+    const p=a.p,earlier=visible.slice(0,i);
+    if(!p.box){
+      // Reduced motion uses flat spacing and never lifts the parcel.
+      for(const b of earlier.sort((a,b)=>a.p.cx-b.p.cx)){
+        if(Math.abs(p.cy-b.p.cy)>=a.h+b.h+2||Math.abs(p.cx-b.p.cx)>=a.w+b.w+2)continue;
+        const slide=b.p.cx+a.w+b.w+2-p.cx;
+        p.cx+=slide;a.dx+=slide;
+      }
+      continue;
+    }
+    if(!p.job)jumpAcross(a,earlier);
+    // Also clear a parcel already in mid-hop or a bend in a rotated view.
+    earlier.sort((a,b)=>(b.p.cy-b.rise)-(a.p.cy-a.rise));
+    for(const b of earlier){
+      if(Math.abs(p.cx-b.p.cx)>=a.w+b.w+1)continue;
+      const overlap=p.cy-a.rise-(b.p.cy-b.rise);
+      if(Math.abs(overlap)<a.h+b.h+1)a.rise+=a.h+b.h+1+overlap;
+    }
+  }
+  return visible.map(({p,w,h,s,dx,dy,rise})=>{
+    p.slide=dx;p.shift=dy-rise;
+    if(p.box&&rise>4){
+      p.box.style.clipPath='';
+      p.tag.style.opacity=Math.max(+p.tag.style.opacity,Math.min(1,(rise-4)/18)*p.box.style.opacity);
+      p.tag.style.pointerEvents='';
+    }
+    p.cy-=rise;
+    p.art.setAttribute('transform',`translate(${dx},${p.shift})`);
+    p.shadow.setAttribute('transform',`translate(0,${rise/s})`);
+    p.shadow.setAttribute('opacity',.16/(1+rise/40));
+    return [p.cx,p.cy,w,h];
+  });
+}
+
+function placeParcelLabels(){
+  const occupied=captionBounds.concat(separateParcels());
+  for(const p of transfers){
+    const {w,h,mid,dx,dy,scale}=p.plate;
+    const {e,f}=p.node.transform.baseVal[0].matrix;
+    const x=e+dx+p.slide,y=f+dy+p.shift;
+    let u=x,v=y;
+    const free=([a,b])=>occupied.every(([cx,cy,hw,hh])=>
+      Math.abs(a-cx)>=w+hw+2.4||Math.abs(b-cy)>=h+hh+2.4);
+    if(p.tag.style.opacity!=='0'&&!free([x,y])){
+      // The nearest free spot along either axis sits at an obstacle edge.
+      const spots=occupied.flatMap(([a,b,r,d])=>[
+        [x,b-d-h-3],[x,b+d+h+3],[a-r-w-3,y],[a+r+w+3,y]
+      ]);
+      const cost=([a,b])=>Math.abs(a-x)+Math.abs(b-y);
+      [u,v]=spots.sort((a,b)=>cost(a)-cost(b)).find(free);
+    }
+    if(p.tag.style.opacity!=='0')occupied.push([u,v,w,h]);
+    p.tag.setAttribute('transform',`translate(${u-e},${v-f-mid}) scale(${scale})`);
+    const link=u!==e||Math.abs(v-p.cy)>32;
+    p.leader.style.opacity=link&&!(innerWidth<=800&&camera.zoom<1.45)?p.tag.style.opacity:'0';
+    if(link)p.leader.setAttribute('d',`M${p.cx-e} ${p.cy-f}L${u-e} ${v-f}`);
+  }
+}
+
 function moveTraffic(){
   if(mode!=='floor'||!$('factory'))return;
   motionAudio();
   const animate=motionOK();
   if(transfers.some(p=>p.intake!=null&&p.intake!==animate)){
     showTraffic(log[idx],true);paintParcel();
+  }
+  const seconds=pace==='story'?storyOffset+progress*storyTime(log[idx]):(clock-first)/speed;
+  for(const line of $('belts').children)line.style.strokeDashoffset=animate?-(seconds*16%36):0;
+  // Coordination can span several records, including ledger changes.
+  const signal=document.querySelector('#factory .signal');
+  if(signal?.style.display==='block'){
+    const phase=seconds/2.4%1;
+    signal.style.transform=`scale(${.35+3.1*phase})`;
+    signal.style.opacity=Math.min(1,phase*12)*(1-phase);
   }
   const narrow=innerWidth<590;
   labels.forEach(([name,j],i)=>{
@@ -268,12 +513,13 @@ function moveTraffic(){
     if(p.unit){
       const phase=clamp((at-.735)/.265,0,1);
       p.unit.style.setProperty('--load',Math.min(1,phase*3.5));
-      machineStroke(p,phase);
+      machineStroke(p,seconds);
     }
     if(p.release)p.release.style.setProperty('--load',Math.max(0,1-progress/.16));
     const top=p.box?y:y-p.offset;
     p.node.setAttribute('transform',`translate(${x.toFixed(2)},${top.toFixed(2)})`);
   }
+  placeParcelLabels();
   for(const el of all('[data-remaining]')){
     const d=log[+el.dataset.remaining].time-clock;
     const text=d<=0?'now':elapsed(d);
@@ -289,12 +535,21 @@ function moveTraffic(){
   }
 }
 function reactToRecord(e){
-  for(const old of all('.rearIntake,.motionRim'))old.remove();
+  for(const old of all('.rearIntake,.motionSmoke'))old.remove();
   for(const unit of all('.motionHot')){
     unit.style.removeProperty('--load');unit.classList.remove('motionHot');
-    for(const face of unit.querySelectorAll('[fill^="var("]'))face.style.fill='';
+    for(const el of unit.querySelectorAll('.motionLamp')){
+      el.style.fill='';el.style.stroke='';el.classList.remove('motionLamp');
+    }
+    for(const part of unit.querySelectorAll('.motionPiston')){
+      part.style.translate='';part.classList.remove('motionPiston');
+      for(const el of part.children){el.style.scale='';el.style.fill=''}
+    }
   }
+  storyOffset=log.slice(0,idx).reduce((t,event)=>t+storyTime(event),0);
+  finishBelts();
   transfers.forEach(setTravel);
+  prepareLabels();
   for(const m of all('.machine')){
     const i=+m.dataset.seat,j=nextForStation(i),kind=j?operation(j).kind:i===0&&work.length?'coordinate':e.r===i?'report':'idle';
     m.dataset.process=kind;
@@ -311,13 +566,15 @@ function reactToRecord(e){
       if(motionOK()){
         device.style.animation='none';
         device.style.opacity=0;
-        if(owner){
+        if(i===0&&(owner||kind==='coordinate'&&!editing)){
+          if(!owner)warmUnit(m);
+          device.style.color='var(--accent)';
+          device.style.display='block';
+        }else if(owner&&i>=3){
           owner.device=device;
-          if(i===0)device.style.display='block';
-          else{
-            if(i===4)device.style.filter='drop-shadow(0 1px 0 var(--ink))';
-            for(const line of device.children)line.style.strokeWidth=i===1?'10':'5';
-          }
+          device.style.color='var(--accent)';
+          if(i===4)device.style.filter='drop-shadow(0 1px 0 var(--ink))';
+          for(const line of device.children)line.style.strokeWidth='3';
         }
       }
     }
