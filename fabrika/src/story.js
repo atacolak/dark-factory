@@ -91,17 +91,10 @@ function storyFocus(){
     `<button class="response" data-action="trace">${esc(roles[seat].name)} · Stage trace ↗</button>`;
 }
 window.addEventListener('DOMContentLoaded',()=>{
-  const previousRender=hooks.render,main=$('main'),detail=$('detail');
+  const previousRender=hooks.render,main=$('main');
   let painted;
   function update(){
-    const floor=mode==='floor';
-    const wide=false;
-    if(detail.hidden!==wide){
-      main.style.transition=painted&&motionOK()?'grid-template-columns .42s cubic-bezier(.22,.76,.22,1)':'';
-      main.style.gridTemplateColumns=wide?'minmax(0,1fr) 0px':'';
-      detail.hidden=wide;
-    }
-    if(!floor||painted===transfers)return;
+    if(mode!=='floor'||painted===transfers)return;
     painted=transfers;
     storyFocus();
   }
@@ -112,7 +105,7 @@ window.addEventListener('DOMContentLoaded',()=>{
     if(mode!=='floor'||editing)return;
     if(seat<0)return;
     const jump=ev.target.closest('button[data-go]');
-    if(jump?.dataset.packet)return;
+    if(jump?.dataset.packet||ev.target.closest('[data-decision]'))return;
     if(jump){
       ev.stopPropagation();
       const playing=!!run;

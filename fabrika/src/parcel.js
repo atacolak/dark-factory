@@ -21,15 +21,16 @@ function readParcel(value){
 }
 function dismissParcel(){
   if(!parcel)return;
-  parcel=null;paintParcel();keep();
+  closeLetter();parcel=null;paintParcel();moveTraffic();keep();
 }
 function cargoPanel(i){
   const p=transfers[i];if(!p)return;
+  closeLetter();
   if($('traceReader'))closePatch();
   document.querySelector('#detail [data-close-version]')?.click();
   parcel={e:p.e,from:p.from,to:p.to,name:p.name,job:p.job};
   paintParcel();moveTraffic();keep();
-  if(innerWidth<=800)$('packagePreview').scrollIntoView({block:'nearest'});
+
 }
 // A packet has a fixed reading position. The map tracks its serial and route.
 function taskNav(e,to,job){
@@ -40,11 +41,11 @@ function taskNav(e,to,job){
 function packetBody(e,to,job){
   const a=job&&operation(job),end=job?.end,answer=a?.observed;
   const source=job?e:cycle().jobs.find(j=>j.end===e)?.start;
-  const msg=(x,label)=>x&&known(x)&&taskPosts.has(x)?`<button data-post="${x.i}">${label} ↗</button>`:'';
+  const msg=(x,label)=>x&&known(x)&&taskPosts.has(x)?`<button data-post="${x.i}" aria-expanded="false">${label}</button>`:'';
   const description=a?a.brief:receiptText(e);
   const name=a?a.title:{ACCEPT:'Requirements met',PASS:'Load test passed',FAIL:'Load test failed',CONTRACT:'Terms returned',BUILD:'Build submitted',HANDOFF:'Policy delivered',CLOSE:'Stage closed',FIX:'Repair requested',NUDGED:'Reminder sent'}[e.k]||outcome(e);
-  const lead=a?msg(e,e.k==='OPEN'?'Read brief':'Read '+outcome(e).toLowerCase()):msg(e,'Read message');
-  const other=job?msg(answer,'Read reply'):msg(source,'Read request');
+  const lead=a?msg(e,e.k==='OPEN'?'Brief':outcome(e)+' message'):msg(e,'Message');
+  const other=job?msg(answer,'Read reply'):msg(source,'Request');
   return `<h3>${esc(name)}</h3>
     ${job?`<div class="workmeter" aria-hidden="true"><i data-bar="${end.i}"></i></div>`:''}
     ${taskNav(e,to,job)}
@@ -56,7 +57,7 @@ function packetBody(e,to,job){
       ${job&&e.k==='OPEN'&&taskPosts.has(e)?`<div class="row">Brief sent <code>${taskPosts.get(e).at.slice(0,8)}</code></div>`:''}
       ${job?`<div class="row">Recorded reply <code>${end.t}</code></div>
         ${a.due?`<div class="row">Deadline <code>${stamp(a.due)}</code></div>`:''}
-        <button data-action="taskRule">What counts as a reply? ↗</button>`:''}
+        <details class="replyRule"><summary>Reply conditions</summary><p>${esc(a.guard)} ${esc(a.rule)}</p></details>`:''}
     </div>`;
 }
 function expandTask(open){
@@ -76,7 +77,7 @@ function paintParcel(){
     t.belt.classList.toggle('tracked',match);
   }
   box.hidden=!parcel;
-  $('inspect').classList.toggle('on',mode==='floor'&&(seat>=0||!!parcel));
+  syncInspector();
   refreshActivity();
   if(!parcel){box.source='';return}
   const {e,to,from,job}=parcel;
@@ -92,7 +93,6 @@ function paintParcel(){
     const focused=box.contains(document.activeElement)?document.activeElement.id:'';
     box.innerHTML=box.source=html;
     $('closeParcel').onclick=dismissParcel;
-    bindTaskPosts(box);
     $('taskToggle').onclick=()=>expandTask(!parcel.expanded);
     if(changed){$('detail').scrollTop=0;if(motionOK())box.animate([{opacity:.55},{opacity:1}],{duration:180})}
     else if(focused)$(focused)?.focus({preventScroll:true});
@@ -100,49 +100,7 @@ function paintParcel(){
   if($('taskInfo').hidden===!!parcel.expanded)expandTask(!!parcel.expanded);
 }
 
-function bindHover(){
-  const art=$('art');
-  let timer=0,hide=0,current=null,cardClick=null;
-  function clear(){
-    clearTimeout(timer);clearTimeout(hide);current=null;
-    if($('cargoHint'))$('cargoHint').hidden=true;
-  }
-  art.addEventListener('pointerover',ev=>{
-    // Removing a task under a still pointer isn't a request for another preview.
-    if(cardClick&&ev.clientX===cardClick.x&&ev.clientY===cardClick.y)return;
-    cardClick=null;
-    if(ev.target.closest('#cargoHint')){clearTimeout(hide);return}
-    const node=ev.target.closest('.cargo,.machine');
-    if(!node||innerWidth<=800||ev.pointerType==='touch'||editing||ev.buttons||parcel||document.body.classList.contains('placing'))return;
-    clearTimeout(hide);if(current===node&&(!$('cargoHint').hidden||timer))return;
-    clear();current=node;
-    timer=setTimeout(()=>{
-      if(!node.isConnected||editing||parcel||!$('cargoHint')||node.style.visibility==='hidden')return clear();
-      const hint=$('cargoHint'),station=node.matches('.machine');
-      hint.dataset.event=idx;
-      hint.dataset.pin=station?'hint-station-'+node.dataset.seat:'hint-'+node.dataset.pin;
-      if(station){
-        hint.innerHTML=stationHint(+node.dataset.seat);
-      }else{
-        const p=transfers[+node.dataset.cargo];if(!p||p.node!==node)return clear();
-        const a=p.job&&operation(p.job);
-        hint.innerHTML=`<small>${p.job&&p.e.r===p.to?roles[p.to].name+' · after contract':roles[p.from].name+' → '+roles[p.to].name}</small><b>${a?a.title:p.name}</b>`;
-      }
-      hint.classList.toggle('stationHint',station);
-      hint.hidden=false;
-      settle(hint);
-    },235);
-  });
-  art.addEventListener('pointerout',e=>{
-    if(!current||current.contains(e.relatedTarget)||e.relatedTarget?.closest?.('#cargoHint'))return;
-    clearTimeout(timer);clearTimeout(hide);hide=setTimeout(clear,480);
-  });
-  for(const name of ['pointerdown','wheel','pointerleave'])art.addEventListener(name,e=>{if(!e.target.closest('#cargoHint'))clear()},{passive:true});
-  document.addEventListener('click',e=>{
-    if(e.target.closest('#cargoHint'))clear();
-    if(e.target.closest('#packagePreview.taskCard')&&e.detail)cardClick={x:e.clientX,y:e.clientY};
-  });
-  window.addEventListener('keydown',clear);
+function bindPacketNavigation(){
   // The document's data-go handler moves the clock and saves history first.
   window.addEventListener('click',ev=>{
     const key=ev.target.closest('[data-packet]')?.dataset.packet;

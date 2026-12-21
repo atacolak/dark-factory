@@ -50,9 +50,8 @@ async function test() {
     const rect=await page.locator('#packagePreview').boundingBox();
     await page.click('#taskToggle');
     assert.equal((await page.locator('#packagePreview').boundingBox()).y,rect.y);
-    await page.click('#taskInfo [data-action=taskRule]');
-    assert.match(await page.innerText('#modal'),/independent reference/);
-    await page.keyboard.press('Escape');
+    await page.click('#taskInfo .replyRule summary');
+    assert.match(await page.innerText('#taskInfo'),/independent reference/);
     assert.equal(await page.getAttribute('#packagePreview','data-pin'),'packet-2-4');
     assert.match(await page.innerText('#packagePreview'),/02:25:30/);
     assert.match(await page.innerText('#packagePreview'),/02:06:40/);
@@ -108,20 +107,88 @@ async function test() {
       return {events:log.length,ledgers:log.filter(e=>e.book).length,requests:cycles.flatMap(c=>c.jobs).length,previews};
     });
     assert.deepEqual(checks,{events:113,ledgers:28,requests:44,previews:291});
-    await page.evaluate(()=>go(14));
+    await page.evaluate(()=>go(14,0));
     await page.click('#evidence > summary');
     assert.match(await page.innerText('.gate'),/28m 33s/);
     await page.click('.gate [data-go="16"]');
     assert.equal(await page.locator('.gain').count(),0);
-    await page.evaluate(()=>{go(21);$('evidence').open=false});
+    await page.evaluate(()=>{go(21,4);$('evidence').open=false});
     await page.click('#evidence > summary');
     assert.match(await page.innerText('.output'),/52.45%/);
-    await page.evaluate(()=>go(42));
+    await page.evaluate(()=>go(42,4));
     assert.equal(await page.locator('.receipt').count(),2);
-    await page.evaluate(()=>go(98));
+    await page.evaluate(()=>go(98,4));
     assert.match(await page.innerText('.paperBody .reading'),/1,300.56/);
-    await page.evaluate(()=>go(108));
+    await page.evaluate(()=>go(108,4));
     assert.match(await page.innerText('.paperBody .reading'),/443.38/);
+    // The dock owns the transition. Transport and station work cannot overlap.
+    await page.evaluate(()=>{go(2,0);seek(7565)});
+    assert.equal(await page.locator('.floor-actions button').count(),0);
+    assert.equal(await page.locator('#bars #showFailure').count(),1);
+    const deliveries=await page.evaluate(()=>{
+      const jobs=transfers.filter(p=>p.job),times=jobs.map(p=>p.arrival);
+      for(const t of times){
+        for(const step of [-.01,.01]){
+          seek(t+step);
+          const p=jobs.find(p=>p.arrival===t),r=p.to;
+          const station=document.querySelector('.machine[data-seat="'+r+'"]');
+          const active=step>0;
+          if(p.visible===active||(p.belt.style.visibility==='hidden')!==active||
+            station.classList.contains('working')!==active||
+            (completed(p.job)>0)!==active||(+p.unit.style.getPropertyValue('--load')>0)!==active)
+            throw Error('Wrong intake state for '+r+' at '+clock);
+        }
+      }
+      return times.length;
+    });
+    assert.equal(deliveries,4);
+    await page.evaluate(()=>{go(3,0);seek(7607)});
+    const row='#ledger [data-arrival="3"]';
+    assert.equal(await page.innerText(row+' .outcomeLink'),'Completed');
+    assert.equal(await page.locator(row+' svg').count(),1);
+    assert.match(await page.getAttribute(row+' [data-bar]','style'),/scaleX\(1\)/);
+    await page.click(row+' .outcomeLink');
+    assert(await page.isVisible('#detail #taskMessage'));
+    assert.equal(await page.isVisible('#modal'),false);
+    await page.keyboard.press('Escape');
+    await page.locator('.drawing').click({position:{x:88,y:18}});
+    assert.deepEqual(await page.evaluate(()=>[seat,clock,$('detail').hidden]),[-1,7607,true]);
+    await page.evaluate(()=>go(4,1));
+    await page.click('.paperBody [data-patch]');
+    await page.waitForSelector('#detail #traceReader .renderedFile h4');
+    assert.equal(await page.isVisible('#factory'),true);
+    await page.click('#traceReader .patchView');
+    assert.equal(await page.locator('#traceReader .patchRow[data-op="+"]').count(),89);
+    await page.keyboard.press('Escape');
+    // Same-revision decisions have one reader. Retain the source of repeat builds.
+    await page.evaluate(()=>{restore('#e=96&t=22345&v=floor&r=3&c=96.0&m=96');render()});
+    assert.equal(await page.getAttribute('#taskMessage','data-event'),'96');
+    assert.doesNotMatch(await page.innerText('.decisions'),/FAIL|PASS/);
+    await page.click('#rawPost summary');
+    for(const [id,r,to] of [[98,4,0],[96,3,0],[94,1,3],[98,4,0]]){
+      await page.click('[data-decision="'+id+'"]');
+      assert.deepEqual(await page.evaluate(()=>[idx,seat,parcel.e.i,parcel.to,$('rawPost').open,
+        $('rawPost').querySelector('pre').textContent===taskPosts.get(log[idx]).text]),[id,r,id,to,true,true]);
+    }
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#taskMessage').count(),0);
+    assert(await page.isVisible('#packagePreview'));
+    const pairings=await page.evaluate(()=>{
+      const pairs=[];
+      for(const e of log.filter(e=>e.k==='BUILD')){
+        go(e.i,1);readTaskPost(e);
+        const links=all('#taskMessage [data-decision]').map(b=>log[+b.dataset.decision]);
+        if(!links.every(x=>x.h===e.h&&x.s===e.s))throw Error('Crossed builds');
+        pairs.push(links.map(x=>x.i));
+      }
+      return pairs;
+    });
+    assert.deepEqual(pairings,[[9,12,13],[18,19,21],[33,36,42],[41,43,47],[60,61,69],[68,70,74],[94,96,98],[102,103,108],[104,103,108]]);
+    await page.click('[data-decision="108"]');
+    assert.equal(await page.getAttribute('#taskMessage','data-source'),'104');
+    await page.click('[data-decision="104"]');
+    assert.equal(await page.evaluate(()=>idx),104);
+
     // Follow the repair without losing the tracked packet or the active station.
     await page.click('#showFailure');
     if(await page.locator('[data-layout="split"]').count())await page.click('[data-layout="split"]');

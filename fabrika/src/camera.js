@@ -19,9 +19,10 @@ function cameraMatrix(){
   const [a,b]=plane(1,0),[c,d]=plane(0,1/.48),[e,f]=ground([0,0]);
   return `matrix(${a} ${b} ${c} ${d} ${e} ${f})`;
 }
+const clampZoom=z=>clamp(z,.60,3.75);
 function cameraBounds(){
   const c=camera;
-  c.zoom=clamp(c.zoom,.75,3.75);
+  c.zoom=clampZoom(c.zoom);
   c.x=clamp(c.x,-110,1140);c.y=clamp(c.y,-200,760);
   c.yaw=((c.yaw+540)%360+360)%360-180;c.tilt=clamp(c.tilt,.36,.998);
 }
@@ -43,9 +44,11 @@ function loadCamera(value){
   const [x,y,z,a,t]=value.split(',').map(Number);
   Object.assign(camera,{x,y,zoom:z/100,yaw:a/10,tilt:t/1000});cameraBounds();
 }
+const floorHeight=()=>562+(exploded?56:0);
 function cameraBox(){
-  const {x,y,zoom,tilt}=camera;
-  const height=(562+Math.max(0,tilt-.48)*710+(exploded?56:0))/zoom,width=1120/zoom;
+  // A tilt changes the projection. Only explicit zoom should change the scale.
+  const {x,y,zoom}=camera;
+  const height=floorHeight()/zoom,width=1120/zoom;
   return [x-width/2,y-height/2-(exploded?15:0),width,height].join(' ');
 }
 const cameraKey=()=>[camera.yaw,camera.tilt,planRevision].join('-');
@@ -88,33 +91,40 @@ function paintCamera(){
   $('camZoom').textContent=Math.round(camera.zoom*100)+'%';camStatus();
   hooks.render?.();
 }
-function zoomAt(ratio,x,y){
-  const svg=$('factory'),m=svg.getScreenCTM();if(!m)return;
-  const c=camera,z=c.zoom;c.zoom=clamp(z*ratio,.75,3.75);
-  if(x!==undefined){
-    const pt=new DOMPoint(x,y).matrixTransform(m.inverse());
-    c.x+=(pt.x-c.x)*(1-z/c.zoom);c.y+=(pt.y-c.y)*(1-z/c.zoom);
-  }
+// Several wheel or pinch samples can land before the SVG gets its next
+// viewBox. Reproject the anchor from the current camera on every sample.
+function frameUnderPointer(){
+  const rect=$('factory').getBoundingClientRect();
+  return {cx:rect.left+rect.width/2,cy:rect.top+rect.height/2,
+    unit:Math.max(1120/rect.width,floorHeight()/rect.height)};
+}
+function zoomAt(zoom,x,y){
+  const {cx,cy,unit}=frameUnderPointer(),z=camera.zoom;
+  camera.zoom=clampZoom(zoom);
+  const offset=unit*(1/z-1/camera.zoom);
+  camera.x+=(x-cx)*offset;camera.y+=(y-cy)*offset;
   cameraBounds();
 }
 function bindCamera(){
   const art=$('art'),points=new Map();
-  let drag=null,dirty=0,suppress=false,timer=0,tween=0;
+  let drag=null,dirty=0,suppress=false,timer=0,tween=0,wheelGoal=0;
   const queue=()=>{if(!dirty)dirty=requestAnimationFrame(()=>{dirty=0;paintCamera()})};
   function finish(){clearTimeout(timer);timer=setTimeout(keep,100)}
   function stopTracking(){
-    cancelAnimationFrame(tween);tracking=false;tracked=-1;camStatus();
+    cancelAnimationFrame(tween);wheelGoal=0;tracking=false;tracked=-1;camStatus();
   }
-  function easeTo(next){
+  function easeTo(next,cursor){
     cancelAnimationFrame(tween);
     const from={...camera},start=performance.now(),pivot='yaw' in next&&!('x' in next)?toFloor(camera.x,camera.y):null;
+    if(cursor)wheelGoal=next.zoom;
     if('yaw' in next)next={...next,yaw:from.yaw+(next.yaw-from.yaw+540)%360-180};
     function frame(now){
-      const t=motionOK()?1-Math.pow(1-clamp((now-start)/245,0,1),3):1;
-      for(const k in next)camera[k]=from[k]+(next[k]-from[k])*t;
+      const t=motionOK()?1-Math.pow(1-clamp((now-start)/(cursor?130:245),0,1),3):1;
+      if(cursor)zoomAt(from.zoom+(next.zoom-from.zoom)*t,...cursor);
+      else for(const k in next)camera[k]=from[k]+(next[k]-from[k])*t;
       if(pivot)turnCamera(camera.yaw,camera.tilt,pivot);
       cameraBounds();paintCamera();
-      if(t<1)tween=requestAnimationFrame(frame);else keep();
+      if(t<1)tween=requestAnimationFrame(frame);else{wheelGoal=0;keep()}
     }
     tween=requestAnimationFrame(frame);
   }
@@ -149,12 +159,12 @@ function bindCamera(){
     stopTracking();
     if(cmd==='focus')focus(seat>=0?seat:Math.max(0,log[idx].r),2);
     if(cmd==='home')easeTo(home);
-    if(cmd==='top')easeTo({...home,tilt:.998});
+    if(cmd==='top')easeTo({...home,y:281,tilt:.998,zoom:.60});
     if(cmd==='in'||cmd==='out')easeTo({zoom:camera.zoom*(cmd==='in'?1.35:1/1.35)});
     if(cmd==='rotate')easeTo({yaw:camera.yaw+90});
   }
   art.addEventListener('click',ev=>{
-    if(suppress&&ev.target.closest('#factory')){suppress=false;ev.stopImmediatePropagation();ev.preventDefault();return}
+    if(suppress&&ev.detail&&ev.target.closest('.drawing')&&!ev.target.closest('.camera')){suppress=false;ev.stopImmediatePropagation();ev.preventDefault();return}
     const cmd=ev.target.closest('[data-cam]')?.dataset.cam;
     if(cmd)command(cmd);
     if(editing&&ev.target.closest('#factory'))ev.stopImmediatePropagation();
@@ -198,11 +208,21 @@ function bindCamera(){
   const onMap=e=>e.target.closest('#factory')&&!document.body.classList.contains('placing');
   art.addEventListener('wheel',e=>{
     if(!onMap(e))return;
-    e.preventDefault();if(drag)return;stopTracking();
+    e.preventDefault();if(drag)return;
+    const goal=wheelGoal||camera.zoom;stopTracking();
     const unit=e.deltaMode===1?16:e.deltaMode===2?110:1;
     const dx=e.deltaX*unit,dy=e.deltaY*unit;
-    if(e.ctrlKey||e.metaKey||e.altKey){
-      zoomAt(Math.exp(-clamp(dy*(e.ctrlKey?.007:.002),-.55,.55)),e.clientX,e.clientY);
+    // A mouse notch is commonly reported in lines or 100/120 CSS pixels.
+    // Keep fine, two-axis trackpad gestures and modified pinch independent.
+    const wheel=!dx&&!e.shiftKey&&(e.deltaMode!==0||Math.abs(dy)===100||Math.abs(dy)===120);
+    if(wheel||e.ctrlKey||e.metaKey||e.altKey){
+      const rate=e.ctrlKey&&e.deltaMode===0&&!wheel ? .007 : .002;
+      const factor=Math.exp(-clamp(dy*rate,-.36,.36));
+      if(wheel&&motionOK()){
+        easeTo({zoom:clampZoom(goal*factor)},[e.clientX,e.clientY]);
+        return;
+      }
+      zoomAt(camera.zoom*factor,e.clientX,e.clientY);
     }else{
       const x=e.shiftKey&&!dx?dy:dx,y=e.shiftKey&&!dx?0:dy;
       if(orbitMode){const s=$('factory').getScreenCTM().a;camera.x+=x/s;camera.y+=y/s}
@@ -219,16 +239,16 @@ function bindCamera(){
   function anchor(){
     const g=geometry(),m=$('factory').getScreenCTM();
     const point=new DOMPoint(g.x,g.y).matrixTransform(m.inverse());
-    return {...g,scale:m.a,startX:camera.x,startY:camera.y,floor:toFloor(point.x,point.y),inverse:m.inverse()};
+    return {...g,...frameUnderPointer(),yaw:camera.yaw,zoom:camera.zoom,scale:m.a,startX:camera.x,startY:camera.y,floor:toFloor(point.x,point.y),inverse:m.inverse()};
   }
   function cancelDrag(){
     if(drag?.edit)endMove(drag.edit,false);
-    drag?.layer.classList.remove('dragging','turning');
+    drag?.layer.classList.remove('dragging');
     drag=null;points.clear();suppress=false;
   }
   art.addEventListener('pointerdown',e=>{
     if(!onMap(e)||points.size>=2)return;
-    cancelAnimationFrame(tween);
+    cancelAnimationFrame(tween);wheelGoal=0;
     if(drag?.edit)endMove(drag.edit,false);
     points.set(e.pointerId,{x:e.clientX,y:e.clientY});
     suppress=points.size>1;
@@ -250,15 +270,16 @@ function bindCamera(){
       const cursor=new DOMPoint(g.x,g.y).matrixTransform(drag.inverse);
       const p=toFloor(cursor.x,cursor.y);
       editMove(drag.edit,p[0]-drag.floor[0],p[1]-drag.floor[1]);
-    }else if((!!g.d||drag.rotate)!==orbitMode){
-      layer.classList.add('turning');
-      const twist=g.d&&drag.d?(g.angle-drag.angle)*180/Math.PI:0;
-      turnCamera(camera.yaw-dx*.25+twist,camera.tilt+dy*.0022);
-      if(g.d&&drag.d)zoomAt(g.d/drag.d);
-      Object.assign(drag,g);
     }else if(g.d&&drag.d){
-      zoomAt(g.d/drag.d,drag.x,drag.y);
-      camera.x-=dx/drag.scale;camera.y-=dy/drag.scale;
+      // Pinch around the actual midpoint. Translating both fingers moves the
+      // floor under them, and twisting rotates it around that same point.
+      if(!orbitMode)camera.yaw=drag.yaw+(g.angle-drag.angle)*180/Math.PI;
+      camera.zoom=drag.zoom*g.d/drag.d;cameraBounds();
+      const [x,y]=ground(drag.floor),unit=drag.unit/camera.zoom;
+      camera.x=x-(g.x-drag.cx)*unit;
+      camera.y=y-(g.y-drag.cy)*unit+(exploded?15:0);
+    }else if(drag.rotate!==orbitMode){
+      turnCamera(camera.yaw-dx*.25,camera.tilt+dy*.0022);
       Object.assign(drag,g);
     }else{
       camera.x=drag.startX-dx/drag.scale;camera.y=drag.startY-dy/drag.scale;
@@ -269,7 +290,7 @@ function bindCamera(){
     if(!drag||!points.delete(e.pointerId))return;
     if(points.size){Object.assign(drag,anchor());return}
     if(drag.edit)endMove(drag.edit,e.type==='pointerup');
-    drag.layer.classList.remove('dragging','turning');drag=null;finish();
+    drag.layer.classList.remove('dragging');drag=null;finish();
   }
   for(const event of ['pointerup','pointercancel'])window.addEventListener(event,end);
   art.addEventListener('lostpointercapture',e=>{if(e.target===drag?.layer)end(e)});

@@ -16,7 +16,9 @@ function travelTimes(p){
   const paths=routes(e).map(r=>({r,length:trackLength(railEnds({from:p.from,to:r,points:trackPoints(p.from,r)}))})).sort((a,b)=>b.length-a.length);
   const rank=Math.max(0,paths.findIndex(item=>item.r===p.to));
   const longest=paths[0]?.length||1;
-  const span=Math.max(1,stop-sent),time=Math.min(span*(e.k==='OPEN'?.86:.93),400);
+  const span=Math.max(.1,stop-sent);
+  // Keep a short approach and a clear dwell even on a long-running check.
+  const time=Math.min(span*(e.k==='OPEN'?.81:.78),e.k==='OPEN'?54:175);
   const interval=longest/(1-Math.min(.41,(paths.length-1)*.135));
   const gap=paths.length>1?(interval-longest)/(paths.length-1):0;
   p.start=sent+time*(rank*gap/interval);
@@ -160,10 +162,17 @@ const railPosition=(p,at)=>ground(segment(p.points,p.railStart+(p.railEnd-p.rail
 
 // The door's movement is schematic. A notice uses the existing display
 // interval and never creates work or advances a reply.
+// Trapezoidal belt speed. Ease through each gate, cruise along the rail.
+function freight(t){
+  const edge=.16;
+  if(t<edge)return t*t/(2*edge*(1-edge));
+  if(t>1-edge)return 1-freight(1-t);
+  return (t-edge/2)/(1-edge);
+}
 function atDock(p,at){
   // A second addressee gets a smaller copy, on its own recorded route.
   // Separate it from the main reply as they clear their respective doors.
-  const pos=clamp((at-p.delay)/(1-p.delay),0,1);
+  const pos=pairedPlan()?freight(at):clamp((at-p.delay)/(1-p.delay),0,1);
   if(pos>0)lightRollers(p.exit,1-pos/.13);
   lightRollers(p.entry,(pos-(pairedPlan()?.89:.67))/.11);
   const incoming=p.entry&&(!p.exit||pos>=.5);
@@ -175,7 +184,7 @@ function atDock(p,at){
   const slide=incoming?29*pull:(loop?22:9)*Math.max(0,1-pos/(loop?.04:.09));
   const u=ax*slide,v=ay*slide;
   const show=p.copy?clamp(pos/.04,0,1):1;
-  const label=show*clamp(1-2.2*pull,0,1);
+  const label=loop?1:show*clamp(1-2.2*pull,0,1);
   p.node.style.pointerEvents=show?'':'none';
   p.tag.style.opacity=label;
   p.tag.style.pointerEvents=label?'':'none';
@@ -288,12 +297,19 @@ function moveTraffic(){
     }
     if(p.unit){
       const start=local?p.e.time:p.arrival;
-      const phase=loop&&p.job?(clock<start?0:.065+.935*clamp((clock-start)/Math.max(.01,p.job.end.time-start),0,1)):
+      const phase=loop&&p.job?(clock<start?0:.065+.935*completed(p.job)):
         clamp((at-.735)/.265,0,1);
       p.unit.style.setProperty('--load',Math.min(1,phase*7));
       if(animate)machineStroke(p,phase);
     }
     if(p.release)p.release.style.setProperty('--load',Math.max(0,1-progress/.16));
+  }
+  for(const row of all('[data-transit]')){
+    const j=work.find(j=>j.end.i===+row.dataset.transit);
+    if(j){
+      const text=inTravel(j)?'In transit':'Processing';
+      if(row.textContent!==text)row.textContent=text;
+    }
   }
   if(!editing)alignFloor();
   motionAudio();
@@ -492,7 +508,7 @@ const motionAudio=(()=>{
         if(crosses(p.start)||launch&&p.start===e.time&&p.e===e)return play('out');
         if(crosses(p.arrival))return play('in');
       }
-      if(work.some(j=>j.r===1&&crosses(j.start.time+.91*(j.end.time-j.start.time))))play('press');
+      if(work.some(j=>j.r===1&&crosses(intakeTime(j)+.91*(j.end.time-intakeTime(j)))))play('press');
       return;
     }
     if(launch&&routes(e).length){

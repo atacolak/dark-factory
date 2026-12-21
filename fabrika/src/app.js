@@ -27,7 +27,7 @@ function modal(title,html,key=''){
   if(!$('modal').open)$('modal').showModal();$('modal').scrollTop=0;
 }
 function state(){
-  return new URLSearchParams({e:idx,t:Math.floor(clock),v:mode,...cameraState(),l:planName,...previewState(),...(exploded&&mode==='floor'?{x:1}:{}),...(seat>=0?{r:seat}:{})}).toString();
+  return new URLSearchParams({e:idx,t:Math.floor(clock),v:mode,...cameraState(),l:planName,...previewState(),...messageState(),...(exploded&&mode==='floor'?{x:1}:{}),...(seat>=0?{r:seat}:{})}).toString();
 }
 function keep(){
   if(!onScreen)return;
@@ -37,10 +37,11 @@ function keep(){
 }
 function restore(h){
   const q=new URLSearchParams(h.replace(/^#/,''));
-  if(!h){q.set('t','7565');q.set('r','0')}
+  if(!h)q.set('t','7565');
   idx=q.has('e')&&log[+q.get('e')]?+q.get('e'):q.get('play')==='repair'?intro.i:cycles[0].open.i;
   // The main view omits its default layout when mirroring or switching sources.
   // The shared belt is the default here. Preserve explicit layout choices on reload.
+  closeLetter();queuedLetter=q.get('m');
   usePlan(q.get('l')||'split',false);loadCamera(q.get('q'));readParcel(q.get('c'));
   const e=log[idx];clock=clamp(+q.get('t')||e.time,e.time,Math.max(e.time,(log[idx+1]?.time??last+1)-1));
   seat=q.has('r')&&roles[+q.get('r')]?+q.get('r'):-1;
@@ -75,15 +76,15 @@ function bars(){
     const right=i===stages.length-1?100:pos(log.find(e=>e.s===i+2).time);
     return `<span style="left:${left}%;width:${right-left}%"></span><small style="left:${left}%">${i?s.start.slice(0,5):log[0].t.slice(0,5)}</small>`;
   }).join('')+log.map(e=>`<i style="left:${pos(e.time)}%;top:${e.r<0?0:3+e.r*12}px;background:${e.k==='FAIL'||e.k==='FIX'?'var(--coral)':e.k==='COMMIT'?'var(--sub)':'var(--ink)'};${e.r<0?'height:58px':e.k==='FAIL'?'width:6px':''}"></i>`).join('')+
-    `<small style="right:0">${log.at(-1).t.slice(0,5)}</small><div class="cursor" id="cursor"></div>`;
+    `<small style="right:0">${log.at(-1).t.slice(0,5)}</small><div class="cursor" id="cursor"></div>
+    <button id="showFailure" style="left:${pos(failureEvent.time)}%" aria-label="Inspect failed load test at ${failureEvent.t}" title="Failed load test · ${failureEvent.t} UTC">FAIL</button>`;
 }
 function floor(){
   return `<div class="plate-top"><div><h1 id="scene"></h1><div id="goal"></div><div id="storyNotice" role="status" aria-live="polite" hidden></div></div>
-    <div class="floor-actions"><button id="runTransfer" title="Replay the first assignment and its reply">↺ Dispatch</button><button data-replay="0">Start run</button>
-    <button id="showFailure" title="Open the failed load test and follow the fix">Jump to FAIL</button><button id="spread" aria-pressed="false">⤢ Explode</button></div></div>
+  </div>
     <div class="drawing">${drawFloor()}${cameraTools()}</div>
     ${planPanel()}
-    <div class="shipping" data-pin="handoff"><aside id="cargoHint" hidden></aside><div id="sequence"></div><div id="waiting"></div></div>`;
+    <div class="shipping" data-pin="handoff"><div id="sequence"></div><div id="waiting"></div></div>`;
 }
 function overview(){
   return `<div id="diagram" data-pin="brief">
@@ -109,7 +110,16 @@ function drawTime(){
   $('time').value=Math.floor(clock);$('stamp').textContent=stamp(clock)+' UTC';
   $('cursor').style.left=100*(clock-first)/(last-first)+'%';
 }
+function syncInspector(){
+  const selected=mode==='floor'&&(seat>=0||!!parcel);
+  const wide=mode==='floor'&&!selected;
+  $('main').classList.toggle('wide',wide);
+  $('detail').hidden=wide;
+  $('inspect').classList.toggle('on',selected);
+  document.querySelector('[data-mode=floor]').classList.toggle('on',wide);
+}
 function render(){
+  if($('taskMessage')&&$('taskMessage').dataset.context!==letterContext())closeLetter();
   const e=log[idx],art=$('art');
   if(art.dataset.mode!==mode){
     editing=false;
@@ -117,11 +127,8 @@ function render(){
     art.dataset.mode=mode;art.innerHTML=mode==='floor'?floor():overview();
   }
   art.classList.toggle('explode',exploded);
-  if($('spread'))$('spread').setAttribute('aria-pressed',String(exploded));
   all('#laneNames button').forEach((b,i)=>b.classList.toggle('active',i===(seat<0?e.r:seat)));
   all('[data-mode]').forEach(b=>b.classList.toggle('on',b.dataset.mode===mode));
-  $('inspect').classList.toggle('on',mode==='floor'&&seat>=0);
-  if(seat>=0)document.querySelector('[data-mode=floor]').classList.remove('on');
   all('#stagebar button').forEach((b,i)=>{
     const current=e.s===i+1;b.classList.toggle('on',current);
     b.querySelector('small').textContent=idx>=closeOf(i+1).i?'✓ Closed':current?'In progress':'';
@@ -134,6 +141,7 @@ function render(){
   const scroll=same?detail.scrollTop:0;
   const html=mode==='overview'?summary():inspectWork(e,seat);
   if(detail.source!==html){
+    if($('traceReader'))closePatch();
     const focus=detail.contains(document.activeElement)?document.activeElement.dataset:null;
     // Keep the line being read in place when an earlier section grows.
     const top=detail.getBoundingClientRect().top;
@@ -162,7 +170,7 @@ function render(){
   detail.dataset.station=seat;detail.dataset.mode=mode;
   $('trail').textContent=`${idx+1} / ${log.length}   ·   ${actor(e)}  /  ${e.k}  ${e.h}`;
   $('prev').disabled=!idx;$('next').disabled=idx===log.length-1;
-  drawTime();keep();hooks.render?.();
+  syncInspector();drawTime();restoreLetter();keep();hooks.render?.();
 }
 function pause(){
   cancelAnimationFrame(run);run=0;previous=0;
@@ -176,7 +184,7 @@ function openPanel(key){
 }
 function go(i,r=-1,v='floor'){
   pause();if($('modal').open)$('modal').close();panel='';
-  parcel=null;$('detail').scrollTop=0;
+  closeLetter();parcel=null;$('detail').scrollTop=0;
   idx=clamp(i,0,log.length-1);clock=log[idx].time;progress=0;seat=r;mode=v;render();
 }
 function seek(t){
@@ -196,6 +204,7 @@ function tick(now){
 }
 function togglePlay(){
   if(run)return pause();
+  closeLetter();
   if(clock>=last)go(0,0);
   if(mode!=='floor'){mode='floor';render()}
   setPlaying(true);run=requestAnimationFrame(tick);hooks.render?.();
@@ -229,7 +238,7 @@ function showLog(){
   $('modal').scrollTop=Math.max(0,document.querySelector('.here').offsetTop-$('modal').clientHeight/2);
 }
 const actions={
-  follow(){dismissParcel();seat=-1;render()},
+  follow(){closeLetter();dismissParcel();seat=-1;tracking=false;render()},
   mandate(){
     const r=roles[seat];
     modal(r.name+' / mandate excerpts',`<p class="lead">${esc(r.intro)}</p>`+
@@ -257,17 +266,16 @@ function bind(){
   $('brand').onclick=()=>{pause();mode='overview';seat=-1;render()};
   $('prev').onclick=()=>go(idx-1,seat);$('next').onclick=()=>go(idx+1,seat);
   $('time').oninput=()=>{pause();dismissParcel();seek(+$('time').value);keep()};
-  hooksForFloor();bindCamera();bindLayout();bindHover();
+  hooksForFloor();bindCamera();bindLayout();bindPacketNavigation();
+  $('showFailure').onclick=()=>{
+    keep();try{history.pushState(null,'',location.hash)}catch{}
+    go(failureEvent.i,4);
+    cargoPanel(transfers.findIndex(p=>p.to===0&&p.e===failureEvent));
+  };
   $('art').addEventListener('click',event=>{
-    if(event.target.closest('#showFailure')){
-      go(failureEvent.i,4);
-      cargoPanel(transfers.findIndex(p=>p.to===0&&p.e===failureEvent));
-      return;
-    }
-    if(!event.target.closest('#runTransfer'))return;
-    const opening=cycles[0].open;
-    go(opening.i,0);seek(Math.floor(sec(taskPosts.get(opening).at)));keep();
-    if(motionOK())togglePlay();
+    if(editing||event.defaultPrevented||document.body.classList.contains('placing')||!event.target.closest('.drawing')||
+      event.target.closest('.machine,.cargo,button,.camera,[data-cargo],[data-seat],#planPanel'))return;
+    if(seat>=0||parcel)actions.follow();
   });
   $('play').onclick=togglePlay;$('events').onclick=showLog;
   $('modal').addEventListener('close',()=>{
@@ -277,7 +285,7 @@ function bind(){
   $('progress').onclick=()=>{$('todo').hidden=!$('todo').hidden;$('progress').setAttribute('aria-expanded',String(!$('todo').hidden))};
   $('sources').onclick=()=>modal('Sources / '+VER,`<h2>Exposure · BAND Run 08</h2><p class="lead">One human dispatch, five agents and four stages. A reconstruction of the run on 21 December 2026.</p>
     <h3>What the clock shows</h3><p>${log.length} records from the four stage ledgers, the archive summary and 52 agent commits. Activity shows 1,794 tool calls from the same room, with result times for 1,793 matches. The public view contains only tool categories, times and error flags. Packet details include 59 redacted agent messages from the separate Exposure-10 export. The clock starts at the ledger opening, which precedes the first assignment by 7 seconds. Numbers on boxes identify paired work in the replay. On the shared belt, orange boxes are requests and carbon boxes with orange tape are replies. The four assignment copies leave in sequence for readability. Movement and intake are illustrative. A recorded contract can start work inside a station without a new dispatch. Nudge times are precise to the minute. The FIX timestamp is an upper bound from Git. The final sender is unknown.</p>
-    <p>The five lanes run from Conductor to Evaluator in station number order. Story playback compresses long intervals and holds short events. The timer counts down to the recorded reply and includes waiting. SPEC and LOAD carry the build number. The Conductor’s ledger can lag behind the reply until its next commit. The belts show selected handoffs from the role contracts. Package movement illustrates routing. The recorded times come from the archive. Pale ticks indicate commits and dark ticks indicate records. The accent marks activity, the failed check and the repair. Select a station for its trace or a package to inspect its destination. Ledger excerpts are selected from the recorded Git revisions.</p>
+    <p>The five lanes run from Conductor to Evaluator in station number order. Story playback compresses long intervals and holds short events. The timer counts down to the recorded reply and includes waiting. SPEC and LOAD carry the build number. The Conductor’s ledger can lag behind the reply until its next commit. The belts show selected handoffs from the role contracts. Travel times are illustrative. Station progress runs from intake to the recorded reply. The recorded times come from the archive. Pale ticks indicate commits and dark ticks indicate records. The accent marks activity, the failed check and the repair. Select a station for its trace or a package to inspect its destination. Ledger excerpts are selected from the recorded Git revisions.</p>
     <h3>What can be verified</h3><p>All four closing trees match the archived stage folders. Policy files match their handoffs. Every performance number here comes from the team’s Evaluator. Official scores are unknown.</p>
     <p><code>factory5 · archive ${DATA.archive} · band-run8-2026-12-21<br>README.md · agent-history.bundle · ledger-1…4.md</code></p>
     ${hosted?`<a class="hollow" href="${esc(location.pathname+location.search)}" download="Fabrika.html">Download offline replay ↓</a>`:''}`,'sources');
@@ -297,18 +305,17 @@ function bind(){
       go(+d.go,focus);
       if(playing&&idx<log.length-1)togglePlay();
     }
-    if(d.mode){pause();mode=d.mode;seat=-1;render()}
+    if(d.mode){dismissParcel();mode=d.mode;seat=-1;render()}
     if(d.stage){const start=cycles[+d.stage-1].open.i;if(run)replayAt(start);else go(start,0)}
-    if(d.seat!=null){dismissParcel();mode='floor';seat=+d.seat;$('detail').scrollTop=0;render()}
+    if(d.seat!=null){closeLetter();dismissParcel();mode='floor';seat=+d.seat;$('detail').scrollTop=0;render()}
     if(d.action)actions[d.action]?.();
-    if(el.id==='spread'){exploded=!exploded;render()}
   });
   document.addEventListener('keydown',ev=>{
     if($('pair')?.open||$('modal').open||$('write').open||ev.target.closest('input,textarea,select,[contenteditable]')||ev.altKey||ev.metaKey||ev.ctrlKey)return;
     if(ev.target.matches('.machine')&&['Enter',' '].includes(ev.key)){
       ev.preventDefault();ev.target.dispatchEvent(new MouseEvent('click',{bubbles:true}));return;
     }
-    if(ev.key==='Escape'){if(parcel)dismissParcel();else if($('evidence')?.open)$('evidence').open=false;else if(!$('todo').hidden)$('progress').click();else if(seat>=0)actions.follow()}
+    if(ev.key==='Escape'){if($('taskMessage')){closeLetter(true);keep()}else if(parcel)dismissParcel();else if($('evidence')?.open)$('evidence').open=false;else if(!$('todo').hidden)$('progress').click();else if(seat>=0)actions.follow()}
     if(ev.key==='ArrowRight'||ev.key==='ArrowLeft'){ev.preventDefault();go(idx+(ev.key==='ArrowLeft'?-1:1),seat)}
     if(ev.key===' '&&!ev.target.closest('button,a')){ev.preventDefault();togglePlay()}
   });

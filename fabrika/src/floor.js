@@ -97,12 +97,15 @@ function drawFloor() {
     <path class="halo" d="${chain([[-60,-60],[60,-60],[60,60],[-60,60]].map(([a,b])=>pt(a,b,-4)))}Z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-dasharray="6 4"/>
     <g transform="scale(.92)">${deck()}<g class="unit">${machines[i]()}${sy>0||i<2?device[i]:''}</g></g></g>
 
+    <path class="leader" pointer-events="none" fill="none"/>
     <g class="caption" transform="translate(${labels[i].join(',')})">
-      <rect x="-5" y="-5" width="201" height="67" fill="${paper}" opacity=".96"/>
+      <rect x="-6" y="-6" width="193" height="75" fill="${paper}"/>
       <rect width="23" height="23" fill="currentColor"/><text x="11.5" y="16.5" text-anchor="middle" fill="${paper}" font-size="13" font-family="Mono">0${i+1}</text>
-      <text x="31" y="19" font-size="26" font-family="Head" fill="currentColor">${DATA.roles[i].name}</text>
-      <text visibility="hidden" x="1" y="44" font-size="15" font-family="Mono" fill="currentColor" id="state${i}"></text>
-      <rect id="fill${i}" height="0" width="0"/>
+      <text x="31" y="19" font-family="Head">${DATA.roles[i].name}</text>
+      <text id="state${i}" visibility="hidden"/><text class="mapStatus" y="45" font-family="Sans" font-size="18"/>
+      <text class="due" x="181" y="18" text-anchor="end" font-family="Mono" font-size="15"/>
+      <rect class="progressBase" y="56" height="4" width="181" fill="var(--shade)"/>
+      <rect id="fill${i}" y="56" height="4" width="0" fill="var(--accent)"/>
     </g></g>`).join('');
   return `<svg id="factory" viewBox="${cameraBox()}" data-angle="${cameraKey()}" xmlns="http://www.w3.org/2000/svg" stroke-linejoin="round">
     <defs><pattern id="hatch" patternUnits="userSpaceOnUse" width="5" height="5"><path d="M0 5L5 0" stroke="var(--rim)" stroke-width=".8"/></pattern>
@@ -137,6 +140,78 @@ function crossing([l,t,r,b],segments){
   }
   return false;
 }
+// Resolve both kinds of labels in the same plane. Retain the chosen side until
+// a belt, a roof or a viewport edge forces a change, including across redraws.
+const mapSlots=new Map();
+function placeLabel(key,anchor,w,h,layout,used){
+  const {bounds,onTrack,scale}=layout;
+  const x=(anchor[0]+anchor[2])/2,y=(anchor[1]+anchor[3])/2;
+  if(!intersects(anchor,bounds)||w>bounds[2]-bounds[0]||h>bounds[3]-bounds[1])return;
+  const gap=6/scale,dx=(anchor[2]-anchor[0]+w)/2+gap,dy=(anchor[3]-anchor[1]+h)/2+gap;
+  const outward=x<515?-1:1;
+  const choices=[[0,1],[0,-1],[outward,0],[-outward,0]];
+  for(const a of [outward,-outward])for(const b of [1,-1]){
+    choices.push([a,b*.54],[a*.54,b],[a,b]);
+  }
+  const check=(u,v)=>{
+    const l=clamp(u-w/2,bounds[0],bounds[2]-w),t=clamp(v-h/2,bounds[1],bounds[3]-h);
+    const rect=[l,t,l+w,t+h];
+    if(used.some(b=>intersects(b,rect))||onTrack(rect))return;
+    return rect;
+  };
+  let best,side,score=Infinity;
+  const old=mapSlots.get(key);
+  for(const [a,b] of choices){
+    const box=check(x+dx*a,y+dy*b);
+    if(!box)continue;
+    const dist=Math.hypot((box[0]+box[2])/2-x,(box[1]+box[3])/2-y)*scale;
+    const cost=dist+(old?Math.hypot(a-old[0],b-old[1])*60:0);
+    if(cost<score){score=cost;best=box;side=[a,b]}
+  }
+  if(best){mapSlots.set(key,side);return best}
+  // Dense turns and long, straight runs can occupy every immediate side.
+  // Search progressively wider rings, then let the caller use a compact label.
+  const span=Math.hypot(bounds[2]-bounds[0],bounds[3]-bounds[1]);
+  for(let d=Math.min(dx,dy);d<span;d+=17/scale){
+    const steps=Math.ceil(d*scale*.28);
+    for(let i=0;i<steps;i++){
+      const a=i*2*Math.PI/steps;
+      const box=check(x+d*Math.sin(a),y+d*Math.cos(a));
+      if(box)return box;
+    }
+  }
+}
+// A hairline only spans the empty gap between a label and its own object.
+function stem(line,box,anchor,scale,ox=0,oy=0){
+  const x=(anchor[0]+anchor[2])/2,y=(anchor[1]+anchor[3])/2;
+  const u=clamp(x,box[0],box[2]),v=clamp(y,box[1],box[3]);
+  const a=clamp(u,anchor[0],anchor[2]),b=clamp(v,anchor[1],anchor[3]);
+  const d=Math.hypot(a-u,b-v)*scale;
+  line.setAttribute('d',d>10?`M${a-ox},${b-oy}L${u-ox},${v-oy}`:'');
+}
+function stationMeters(svg){
+  const c=cycle();
+  for(const node of svg.plants){
+    const i=+node.dataset.seat,cap=node.querySelector('.caption');
+    const [status,job]=labels[i],incoming=job&&inTravel(job);
+    if(job)node.classList.toggle('working',!incoming);
+    let value=job?completed(job):0,due=job?elapsed(remaining(job)):'';
+    if(i===0){
+      const jobs=c.jobs.filter(j=>known(j.start));
+      const answered=jobs.filter(j=>known(j.end)).length;
+      if(jobs.length){value=answered/jobs.length;due=answered+'/'+jobs.length}
+    }else if(!job&&c.jobs.some(j=>j.r===i&&known(j.end)))value=1;
+    const hot=node.matches(':hover,:focus-visible,.selected');
+    const text=hot&&job&&typeof jobCaption==='function'?jobCaption(job):status;
+    const desc=cap.querySelector('.mapStatus'),val=incoming?'Incoming':text.length>20?status:text;
+    if(desc.textContent!==val)desc.textContent=val;
+    const timer=cap.querySelector('.due');
+    if(timer.textContent!==due)timer.textContent=due;
+    cap.classList.toggle('detail',hot);
+    if(!job||incoming)$('fill'+i).setAttribute('width',incoming?0:181*value);
+  }
+}
+
 function captionLayout(svg,machines){
   const {x,y,width,height}=svg.viewBox.baseVal;
   const w=svg.clientWidth,h=svg.clientHeight;
@@ -144,7 +219,7 @@ function captionLayout(svg,machines){
   const scale=Math.min(w/width,h/height);
   const padX=(width-w/scale)/2,padY=(height-h/scale)/2;
   const bounds=[x+padX+5/scale,y+padY+4/scale,x+width-padX-5/scale,y+height-padY-4/scale];
-  const compact=innerWidth<=800,controls=document.querySelector('.drawing .camera');
+  const controls=document.querySelector('.drawing .camera');
   const occupied=[];
   if(controls){
     const bb=controls.getBoundingClientRect(),frame=svg.getBoundingClientRect();
@@ -162,36 +237,27 @@ function captionLayout(svg,machines){
     const box=machines.find(m=>+m.dataset.seat===r).querySelector('.unit').getBBox();
     return [u-100,v+Math.min(box.y*.92-5-(exploded?37:0),-camera.tilt*100),u+100,v+camera.tilt*100+10];
   });
-  // Keep positions stable on changes of record, focus and panel contents.
+  const small=w<560;
+  const layout={bounds,occupied,roofs,scale,onTrack,small};
+  const used=occupied.concat(roofs);
   for(const node of machines){
-    const r=+node.dataset.seat,cap=node.querySelector('.caption');
-    const [u,v]=centers[r],roof=roofs[r];
-    const size=clamp(scale*23,compact?11:14,20),z=size/(25*scale);
-    const width=([136,109,131,112,127][r]+3)*z,height=30*z;
-    const below=roof[3]+6,above=roof[1]-height-6,side=roof[1]+(roof[3]-roof[1]-height)/2;
-    const outward=u<515?-1:1;
-    const candidates=[];
-    const flank=(dir,h=side)=>[u+(dir<0?-110-width:110),h];
-    if(pairedPlan()&&Math.abs(camera.yaw)<18){
-      if(r===0)candidates.push(flank(-1,v-90));
-      if(r===3||r===4)candidates.push(flank(outward,v+12));
-    }
-    candidates.push([u-width/2,below],[u-width/2,above],flank(outward),flank(-outward));
-    for(const dir of [outward,-outward]){
-      candidates.push(flank(dir,v+5),flank(dir,v-height-42));
-      for(const h of [above,below])candidates.push([u+56*dir-(dir===1?0:width),h]);
-    }
-    const boxes=candidates.map(([a,b])=>[a-4*z,b-4*z,a+width,b+height]);
-    const clear=rect=>inside(rect,bounds)&&!onTrack(rect)&&!occupied.some(t=>intersects(rect,t))&&!roofs.some(t=>intersects(rect,t));
-    const fit=intersects(roof,bounds)&&boxes.find(clear);
+    const r=+node.dataset.seat,cap=node.querySelector('.caption'),roof=roofs[r];
+    let z=(small?.445:clamp(scale*.76,.58,.79))/scale;
+    // On a phone at high magnification only strips of free ground may remain.
+    let fit=small&&camera.zoom>1.55?null:placeLabel('s'+r,roof,193*z,75*z,layout,used);
+    if(!fit&&intersects(roof,bounds)){
+      z=0.43/scale;
+      fit=placeLabel('s'+r,roof,144*z,47*z,layout,used);
+      cap.classList.add('strip');
+    }else cap.classList.remove('strip');
     cap._rect=fit||null;
     cap.style.display=fit?'':'none';
-    if(!fit)continue;
-    occupied.push(fit);
-    cap.firstElementChild.style.width=(width/z+4)+'px';cap.firstElementChild.style.height='34px';
-    cap.setAttribute('transform',`translate(${fit[0]+4*z},${fit[1]+4*z}) scale(${z})`);
+    if(!fit){node.querySelector('.leader').setAttribute('d','');continue}
+    occupied.push(fit);used.push(fit);
+    stem(node.querySelector('.leader'),fit,roof,scale);
+    cap.setAttribute('transform',`translate(${fit[0]+6*z},${fit[1]+6*z}) scale(${z})`);
   }
-  return {bounds,occupied,roofs,scale,onTrack};
+  return layout;
 }
 function alignFloor(){
   const svg=$('factory');if(!svg||!centers||!labels.length||mode!=='floor')return;
@@ -203,7 +269,8 @@ function alignFloor(){
     if(!svg.arrangement)return;
     svg.labelKey=key;
   }
-  const {bounds,occupied,roofs,scale,onTrack}=svg.arrangement;
+  stationMeters(svg);
+  const {occupied,roofs,scale,small}=svg.arrangement;
   const used=occupied.concat(roofs),show=[];
   for(const p of transfers){
     if(!p.visible)continue;
@@ -214,37 +281,61 @@ function alignFloor(){
       svg.insertBefore(p.node,next);p.node.depth=next;
       if(active)p.node.focus({preventScroll:true});
     }
-    const rect=[x-20,y-33,x+20,y+12];
-    used.push(rect);
-    const behind=svg.plants.some(m=>{
-      const r=+m.dataset.seat;
-      return centers[r][1]>y&&Math.abs(x-centers[r][0])<74&&intersects(rect,roofs[r]);
-    });
-    if(behind||Number(p.tag.style.opacity||1)<.45)p.tag.style.visibility='hidden';
-    else show.push(p);
+    p.anchor=[x-20,y-33,x+20,y+12];
+    used.push(p.anchor);
+    show.push(p);
   }
   show.sort((a,b)=>Number(b.node.classList.contains('tracked'))-Number(a.node.classList.contains('tracked')));
-  const seen=new Set();
   for(const p of show){
-    const [x,y]=p.xy,tag=p.tag,key=p.job||p.e;
-    const z=clamp(1/scale,.72,1.25),w=tag.firstElementChild.width.baseVal.value*z,h=20*z;
-    const opts=[[0,-41-h],[0,22],[w/2+26,-18],[-w/2-26,-18],[w/2+29,-35-h],[-w/2-29,-35-h],[w/2+29,21],[-w/2-29,21]];
-    const order=opts.map((_,i)=>i);
-    if(p.slot!=null)order.unshift(p.slot);
-    const slot=seen.has(key)?undefined:order.find(i=>{
-      const [a,b]=opts[i],rect=[x+a-w/2-3,y+b-3,x+a+w/2+3,y+b+h+3];
-      if(!inside(rect,bounds)||onTrack(rect)||used.some(r=>intersects(r,rect)))return false;
-      used.push(rect);return true;
-    });
-    tag.style.visibility=slot!=null?'':'hidden';
-    if(slot!=null){
-      seen.add(key);p.slot=slot;
-      const [a,b]=opts[slot];
-      tag.setAttribute('transform',`translate(${a},${b-11*z}) scale(${z})`);
+    const [x,y]=p.xy,tag=p.tag;
+    const detail=p.node.matches('.tracked,:hover,:focus-visible');
+    const wide=tag.querySelector(':scope > rect').width.baseVal.value;
+    let z=(small?.68:clamp(scale*.99,.86,1.04))/scale;
+    const id='p'+p.e.i+'-'+p.to;
+    let fit=detail&&placeLabel(id,p.anchor,224*z,68*z,svg.arrangement,used);
+    const full=!!fit;
+    if(!fit)fit=placeLabel(id,p.anchor,(wide+4)*z,23*z,svg.arrangement,used);
+    let short=false;
+    if(!fit&&small&&intersects(p.anchor,svg.arrangement.bounds)){
+      // Keep the action legible when there is no room for a ticket number.
+      z=.65/scale;
+      short=!!tag.querySelector(':scope > rect + rect');
+      fit=placeLabel(id,p.anchor,(wide+4-(short?33:0))*z,23*z,svg.arrangement,used);
     }
+    tag.classList.toggle('short',short);
+    if(short)tag.style.setProperty('--short-scale',(wide-33)/wide);
+    tag._rect=fit||null;
+    tag.style.visibility=fit?'':'hidden';
+    if(!fit){if(p.guide)p.guide.setAttribute('d','');continue}
+    used.push(fit);
+    if(!p.guide){
+      p.guide=document.createElementNS(svg.namespaceURI,'path');
+      p.guide.setAttribute('class','leader');
+      p.guide.setAttribute('pointer-events','none');
+      p.node.insertBefore(p.guide,tag);
+    }
+    stem(p.guide,fit,p.anchor,scale,x,y);
+    if(full&&!p.note){
+      const name=p.job?operation(p.job).title:p.name;
+      const route=roles[p.from].name+' → '+roles[p.to].name;
+      const left=-wide/2-6;
+      tag.insertAdjacentHTML('afterbegin',`<g class="previewNote" transform="translate(${left},5)">
+        <rect width="222" height="66" class="transitCard"/>
+        <text class="transitTitle" x="7" y="43">${esc(name)}</text>
+        <text class="transitRoute" x="7" y="59">${esc(route)}</text>
+        <text class="transitTime" x="214" y="20" text-anchor="end"></text>
+      </g>`);
+      p.note=tag.firstElementChild;
+    }
+    if(p.note){
+      p.note.style.display=full?'':'none';
+      const time=p.note.lastElementChild,val=p.job?elapsed(remaining(p.job))+' left':p.e.t;
+      if(time.textContent!==val)time.textContent=val;
+    }
+    const offset=(wide-(short?33:0))/2+(full?7:2);
+    tag.setAttribute('transform',`translate(${fit[0]-x+offset*z},${fit[1]-y-(full?4:9)*z}) scale(${z})`);
   }
 }
-
 let watchedFloor;
 const observeFloor=new ResizeObserver(()=>{
   const svg=$('factory');if(!svg||mode!=='floor'||editing)return;
@@ -253,4 +344,10 @@ const observeFloor=new ResizeObserver(()=>{
 function watchFloor(){
   const floor=$('factory');if(!floor||floor===watchedFloor)return;
   observeFloor.disconnect();observeFloor.observe(floor);watchedFloor=floor;
+}
+
+for(const event of ['pointerover','pointerout','focusin','focusout']){
+  document.addEventListener(event,ev=>{
+    if(!run&&!editing&&ev.target.closest?.('.machine,.cargo'))alignFloor();
+  });
 }

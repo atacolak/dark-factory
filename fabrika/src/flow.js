@@ -27,7 +27,17 @@ const cycles=stages.map((s,i)=>{
 const cycle=()=>cycles[log[idx].s-1];
 const currentBuild=(c=cycle())=>c.versions.filter(v=>v.e.i<=idx).at(-1);
 const remaining=job=>Math.max(0,job.end.time-clock);
-const completed=job=>clamp((clock-job.start.time)/(job.end.time-job.start.time),0,1);
+// Delivery is illustrated. Processing begins at intake and ends at the
+// recorded reply. A local operation starts without another trip.
+function intakeTime(job){
+  const p=pairedPlan()&&transfers.find(t=>t.job===job);
+  return p&&!p.local&&Number.isFinite(p.arrival)?p.arrival:job.start.time;
+}
+const inTravel=job=>clock<intakeTime(job);
+function completed(job){
+  const t=intakeTime(job);
+  return known(job.end)?1:clamp((clock-t)/Math.max(.01,job.end.time-t),0,1);
+}
 const elapsed=t=>{const n=Math.max(0,Math.ceil(t));return n>=3600?stamp(n):two(Math.floor(n/60))+':'+two(n%60)};
 const duration=t=>{const n=Math.round(t);return (n>=3600?Math.floor(n/3600)+'h ':'')+(n>=60?Math.floor(n%3600/60)+'m ':'')+(n%60)+'s'};
 const nowJobs=(c=cycle())=>c.jobs.filter(j=>j.start.i<=idx&&idx<j.end.i).sort((a,b)=>a.end.i-b.end.i);
@@ -209,7 +219,7 @@ function showTraffic(e,reproject=false){
   all('.machine').forEach(g=>{
     const i=Number(g.dataset.seat);
     const active=labels[i][1];
-    g.classList.toggle('working',!!active||i===e.r);
+    g.classList.toggle('working',!active&&i===e.r);
     g.classList.toggle('alarm',lit(e)&&(i===4||i===0||i===1&&known(cycle().fix)));
     g.classList.toggle('selected',i===(seat<0?e.r:seat));
     g.setAttribute('aria-pressed',String(i===seat));
@@ -220,7 +230,6 @@ function showTraffic(e,reproject=false){
     t.belt=$('belts').children[i];
   });
   reactToRecord(e);
-  if($('cargoHint')&&$('cargoHint').dataset.event!==String(idx))$('cargoHint').hidden=true;
 }
 function waitLine(j){
   const incoming=j.start.k==='BUILD'?j.start.h:j.start.k==='CONTRACT'?'contract':outcome(j.start);
@@ -280,7 +289,6 @@ function hooksForFloor(){
   };
   document.addEventListener('click',ev=>{
     const el=ev.target.closest('[data-cargo],[data-replay],[data-job]');
-    if(!el&&ev.target.closest('#factory')&&!ev.target.closest('.machine'))dismissParcel();
     if(!el)return;
     if(el.dataset.replay)replayAt(+el.dataset.replay);
     if(el.dataset.cargo!=null){

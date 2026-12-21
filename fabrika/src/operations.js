@@ -120,6 +120,16 @@ function letterContent(post){
   const lines=post.text.split('\n').slice(1);
   if(lines[0]?.startsWith('@'))lines.shift();
   const parts=lines.filter(l=>!/^part \d+\/\d+$|^Objective: yes$|^@Conductor$/i.test(l));
+  if(post.verb==='CONTRACT'){
+    const groups=[];
+    for(const line of parts){
+      const match=line.match(/^([A-Z][\w /(),.-]{1,54}):(?:\s+|$)(.*)/);
+      if(match)groups.push({title:match[1],lines:[match[2]]});
+      else if(groups.length)groups.at(-1).lines.push(line);
+      else if(line.trim())groups.push({title:'Terms',lines:[line]});
+    }
+    return groups.map(({title,lines})=>`<details class="chapter" ${title==='Objective'||groups.length<3?'open':''}><summary>${esc(title)}</summary>${letterBlocks(lines)}</details>`).join('');
+  }
   if(post.verb!=='ASSIGN')return letterBlocks(parts);
   const sections=[{title:'Working agreement',lines:[]}];
   for(const line of parts){
@@ -128,28 +138,98 @@ function letterContent(post){
   }
   return sections.filter(s=>s.lines.join('').trim()).map(s=>`<details class="chapter"><summary>${esc(s.title)}</summary>${letterBlocks(s.lines)}</details>`).join('');
 }
-function readTaskPost(e,context=parcel){
-  const post=taskPosts.get(e);if(!post)return;
-  const role=context?.to||Math.max(seat,0);
-  const title={OPEN:'Assignment',HANDOFF:'Policy handoff',CONTRACT:'Contract',NUDGED:'Reminder',BUILD:'Build',FIX:'Repair request',FAIL:'Failed load test',ACCEPT:'Specification accepted',PASS:'Load test passed',CLOSE:'Stage closed'}[e.k]||post.verb;
-  const assignment=e.k==='OPEN',who=roles[role].name;
-  const job=assignment&&cycle().jobs.find(j=>j.start===e&&j.r===role);
-  const summary=assignment?(job?operation(job).rule:stages[e.s-1].desc):'';
-  const later=clock<sec(post.at.slice(0,8));
-  modal('Stage '+e.s+'  /  '+title,`<article id="taskMessage" data-pin="message-${e.i}">
-    <div class="letterTop"><h2>${esc(post.author)}</h2><code>${post.at.slice(0,8)} UTC${later?' · later in replay':''}</code></div>
-    ${assignment?`<div class="letterSummary"><b>${job?who+'’s task':'Stage objective'}</b><p>${esc(summary)}</p></div>`:''}
-    <div class="letterText">${letterContent(post)}</div>
-    <details id="rawPost"><summary>Original BAND message · private details redacted</summary><pre></pre></details>
-  </article>`);
-  $('rawPost').querySelector('pre').textContent=post.text;
+// Single reading surface for the 59 redacted messages and matched decisions.
+// Preserve which publication was opened for repeated announcements of a build.
+let queuedLetter='';
+const letterContext=()=>[idx,seat,mode,previewState().c].join('-');
+function messageState(){
+  const node=$('taskMessage');
+  if(!node)return {};
+  const {event,source}=node.dataset;
+  return {m:event+(source&&source!==event?'.'+source:'')};
 }
-
-function bindTaskPosts(container,context=parcel){
-  for(const b of container.querySelectorAll('[data-post]')){
-    b.onclick=()=>readTaskPost(log[+b.dataset.post],context);
+function restoreLetter(){
+  if(!queuedLetter)return;
+  const [id,from]=queuedLetter.split('.').map(Number);
+  queuedLetter='';
+  if(known(log[id])&&mode==='floor'&&!$('detail').hidden)
+    readTaskPost(log[id],parcel,log[from]);
+}
+function closeLetter(refocus=false){
+  const node=$('taskMessage');if(!node)return;
+  const b=node.opener;node.remove();
+  if(b?.isConnected){
+    b.setAttribute('aria-expanded','false');
+    if(refocus)b.focus({preventScroll:true});
   }
 }
+function decisions(e,source){
+  if(e.s!==cycle().s||!['BUILD','ACCEPT','PASS','FAIL'].includes(e.k))return '';
+  const version=cycle().versions.find(v=>v.e.h===e.h);
+  if(!version||![version.check,version.test].includes(e)&&e.k!=='BUILD')return '';
+  const links=[source,version.check,version.test].map(x=>{
+    if(!x||!taskPosts.has(x))return '';
+    const name=x===source?'Build':actor(x);
+    const sub=x===source?x.h:known(x)?x.k:'Verdict →';
+    return `<button data-decision="${x.i}" aria-current="${x===e}" ${x===e?'disabled':''} title="${x.t} UTC">${name}<strong>${sub}</strong></button>`;
+  });
+  return `<div class="decisions" role="group" aria-label="Review of ${e.h}">${links.join('')}</div>`;
+}
+function readTaskPost(e,context=parcel,original,opener){
+  const post=taskPosts.get(e);if(!post||!known(e))return;
+  const same=$('taskMessage')?.dataset.event===String(e.i);
+  closeLetter();
+  if(same&&opener){keep();return}
+  if(run)pause();
+  const role=context?.to??Math.max(seat,0);
+  const title={OPEN:'Assignment',HANDOFF:'Policy handoff',CONTRACT:'Contract',NUDGED:'Reminder',BUILD:'Build',FIX:'Repair request',FAIL:'Failed load test',ACCEPT:'Spec accepted',PASS:'Load test passed',CLOSE:'Stage closed'}[e.k]||post.verb;
+  const assignment=e.k==='OPEN',who=roles[role].name;
+  const job=assignment&&cycles[e.s-1].jobs.find(j=>j.start===e&&j.r===role);
+  const summary=assignment?(job?operation(job).rule:stages[e.s-1].desc):'';
+  const source=e.k==='BUILD'?e:
+    original?.k==='BUILD'&&original.h===e.h&&original.s===e.s?original:cycle().versions.find(v=>v.e.h===e.h)?.e;
+  const node=document.createElement('article');
+  node.id='taskMessage';
+  node.dataset.pin='message-'+e.i;node.dataset.event=e.i;node.dataset.context=letterContext();
+  if(source)node.dataset.source=source.i;
+  node.innerHTML=`<div class="letterTop"><b>${esc(post.author)} · ${title}${e.s===cycle().s?'':' · Stage '+e.s}</b><time>${post.at.slice(0,8)}</time><button aria-label="Close message" data-dismiss>×</button></div>
+    ${decisions(e,source)}
+    ${assignment?`<div class="letterSummary"><b>${job?who+'’s task':'Stage objective'}</b><p>${esc(summary)}</p></div>`:''}
+    <div class="letterText">${letterContent(post)}</div>
+    <details id="rawPost"><summary>Original message · redacted</summary><pre></pre></details>`;
+  node.querySelector('#rawPost pre').textContent=post.text;
+  node.querySelector('[data-dismiss]').onclick=()=>{closeLetter(true);keep()};
+  node.opener=opener;
+  opener?.setAttribute('aria-expanded','true');
+  const anchor=opener?.closest('.packetActions,.sheetActions,.ledgerRow,.pastEntry,#activity')||
+    (parcel?document.querySelector('#packagePreview .packetActions'):document.querySelector('.sheet .sheetActions,.sheet .paperBody'));
+  (anchor||$('stationSheet')).after(node);
+  if($('detail').hidden){
+    seat=Math.max(e.r,0);render();return readTaskPost(e,context,original);
+  }
+  const bounds=$('detail').getBoundingClientRect(),top=node.getBoundingClientRect().top;
+  if(innerWidth>800){
+    if(top>bounds.bottom-155||top<bounds.top)$('detail').scrollTop+=top-bounds.top-48;
+  }else if(top>innerHeight-240||top<0)node.scrollIntoView({block:'start'});
+  if(motionOK())node.animate([{opacity:.3},{opacity:1}],{duration:170});
+  keep();
+}
+$('detail').addEventListener('click',ev=>{
+  const b=ev.target.closest('button[data-post],button[data-letter],button[data-decision]');
+  if(!b)return;
+  const d=b.dataset;
+  if(d.decision==null)return readTaskPost(log[+(d.post??d.letter)],parcel,undefined,b);
+  const article=$('taskMessage'),dest=log[+d.decision],source=log[+article.dataset.source];
+  if(!dest||dest.s!==source?.s||dest.h!==source.h||!taskPosts.has(dest))return;
+  const raw=$('rawPost').open;
+  keep();try{history.pushState(null,'',location.hash)}catch{}
+  const to=dest.k==='BUILD'&&[3,4].includes(seat)?seat:0;
+  go(dest.i,dest.r);readParcel(dest.i+'.'+to);paintParcel();moveTraffic();
+  readTaskPost(dest,parcel,source);
+  $('rawPost').open=raw;
+  if(!ev.detail)$('taskMessage').querySelector('[data-dismiss]').focus({preventScroll:true});
+});
+
 // Follow a job's recorded output, even when another revision arrived first.
 // Delivery to the Conductor shows both checks. A repair returns to the
 // reviewer whose verdict triggered it.
@@ -205,7 +285,7 @@ function packetNext(e,to,job){
     return [version.check,version.test].filter(r=>r.i>e.i&&(to===0||to===r.r))
       .map(r=>packetLink(r,0,to===0?actor(r):verdict(r))).join('');
   }
-  if(e.k==='ACCEPT'&&version?.test.i>e.i)return packetLink(version.test,0,'Evaluator');
+  if(e.k==='ACCEPT'&&version?.test.i>e.i)return packetLink(version.test,0,'verdict');
   if(e.k==='PASS'&&c.close.h===e.h&&version?.check.i<e.i&&c.close.i>e.i)
     return packetLink(c.close,e.r,'CLOSE');
   const follow=e.k==='NUDGED'?nudgedJob(c,e,to):c.jobs.find(j=>j.start===e);
@@ -223,33 +303,6 @@ function packetNext(e,to,job){
   }
   return '';
 }
-function taskWindow(j,a){
-  if(!a.due)return '';
-  const origin=a.kind==='define'?'stage open':'CONTRACT';
-  return `<div class="row">${(a.due-j.start.time)/60} min from ${origin}<code>${stamp(a.due)}</code></div>`;
-}
-// The mandate is a summary. The message reader shows redacted BAND text separately.
-actions.taskRule=()=>{
-  const j=parcel?.job;if(!j)return;
-  const a=operation(j),role=a.receivedBy,latest=ledgers().at(-1);
-  modal(role+' / '+a.input+' · Stage '+j.start.s,`
-    <small>Role rule · summary</small><h2>${a.title}</h2>
-    <p>${a.guard}</p><p>${a.brief} ${a.rule}</p>
-    <div class="row line"><small>Expected reply</small><b>${a.expected}</b></div>
-    <div>To ${a.recipients}</div>
-    ${taskWindow(j,a)}
-    <p class="meta">factory5 / mandates / ${role.toLowerCase()}.md · df9970d
-      <br>How you take work${a.due?' · Ground rules 12':''}</p>
-    <div class="line"><small>Run 08 · evidence</small>
-      ${a.kind==='define'?'<p>ASSIGN calls for TASK.md and the stage spec. The requirements here come from the ledger. The ledger does not record delivery times.</p>':''}
-      ${clickTo(j.start,j.start.k==='OPEN'?'Stage opened':actor(j.start))}
-      ${a.observed?clickTo(a.observed,role):'<p>No reply recorded yet for this task.</p>'}
-      ${latest?`<div class="line"><small>Conductor’s last ledger update · ${latest.t} UTC</small>
-        <p>Expected next · ${esc(latest.book.wait)}</p></div>`:''}
-      <div class="row"><button class="link" data-action="req">Stage requirements ↗</button>
-      ${latest?'<button class="link" data-action="ledger">Ledger revisions ↗</button>':''}</div>
-    </div>`);
-};
 function receiptText(e){
   if(e.k==='CONTRACT'&&taskPosts.get(e))return esc(actor(e))+' sent the terms for this stage to Conductor.';
   if(e.k==='CONTRACT')return 'The ledger records the contract.';
