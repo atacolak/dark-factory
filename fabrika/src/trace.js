@@ -339,7 +339,7 @@ function stationHistory(r,mine){
   const simultaneous=pending.length>1?pending.map(versionBlock).join(''):'';
   const gate=r<=2&&!known(stage.handoff)?gateNote():'';
   const results=known(stage.versions[1].test)?stageOutput(stage):'';
-  return `<details id="evidence"><summary><span class="eventBack">← Back</span><span class="eventCount">History · ${events.length}</span></summary>
+  return `<details id="evidence"><summary><span class="eventBack">Stage records</span><span class="eventCount" title="Stage records" aria-label="Stage records"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l4 2"/></svg></span></summary>
     <div class="archiveBody">${rows||'<p>No stage records yet.</p>'}${gate}${simultaneous}${results}</div>
   </details>`;
 }
@@ -368,13 +368,14 @@ function inspectWork(e,seat){
   const address=x=>`<button class="ref" data-revision="${x.i}">Build ${x.h} ↗</button>`;
   const active=j=>{
     const local=j.start.r===j.r&&j.start.k==='CONTRACT',end=j.end;
-    const name=local?jobCaption(j):roles[j.from].name+' → '+roles[j.r].name;
+    const name=local?'In station':roles[j.from].name+' → '+roles[j.r].name;
+    const label=local?'':flightLabel({job:j,e:j.start,to:j.r}).toUpperCase();
     const title=j.start.k==='BUILD'?'verdict':{CONTRACT:'contract',HANDOFF:'policy handoff',BUILD:'build'}[end.k]||'reply';
     return `<div class="wip" data-pin="reply-${end.i}">
-      <div><button class="workName" data-job="${end.i}" aria-label="Inspect packet ${workNumber(j)}"><span>#${workNumber(j)}</span> ${name}</button>
+      <div><button class="workName" data-job="${end.i}" aria-label="Inspect packet ${workNumber(j)}"><span>#${workNumber(j)} ${label}</span> ${name}</button>
       <button class="until" data-go="${end.i}" data-packet="${end.i}.${replyTarget(j,c)}" title="Jump to recorded ${title}"><span data-remaining="${end.i}"></span> →</button></div>
       <div class="workmeter"><i data-bar="${end.i}"></i></div>
-      <div class="phaseLine"><span data-transit="${end.i}"></span><span>Until ${title}</span></div>
+      <div class="phaseLine"><span data-transit="${end.i}"></span><span>${title[0].toUpperCase()+title.slice(1)} due</span></div>
     </div>`;
   };
   const checks=x=>[x.check,x.test].map(a=>{
@@ -460,12 +461,13 @@ function inspectWork(e,seat){
         `<code>${traceCopies[git.full]?'Copy · S'+traceCopies[git.full]:`+${f[0]} −${f[1]}`}</code>`);
     }
   }
-  const label=post?.k==='OPEN'?'Assignment':post?.k==='CONTRACT'?'Contract terms':post?.k==='HANDOFF'?'Policy handoff':post?outcome(post)+' message':'';
-  const letter=post&&taskPosts.has(post)?message(post,label):'';
+  const label=post?.k==='CONTRACT'?'Contract terms':post?.k==='HANDOFF'?'Policy handoff':post?outcome(post)+' message':'';
+  const letter=post&&post.k!=='OPEN'&&taskPosts.has(post)?message(post,label):'';
   const back=focus?'<button class="link dismissSheet" title="All stations" aria-label="All stations" data-action="follow">×</button>':`<button class="link" data-seat="${r}">Inspect ↗</button>`;
   return `<div class="traceStation sheet" data-event="${idx}" data-pin="sheet-${r}">
-    <div class="row"><h2><span>${two(r+1)}</span>${actorName}</h2>${back}</div>
-    <div class="paperBody"><p class="rolePurpose">${esc(stationPurpose[actorName]||roles[r].desc)}</p>${body}</div>
+    <div class="row actorHead" title="Drag to move · Double-click to dock">
+      <h2 title="${esc(stationPurpose[actorName])}"><svg class="agentFace" viewBox="-95 -127 190 192" aria-hidden="true"><use href="#unit-${r}"/></svg>${actorName}</h2>${back}</div>
+    <div class="paperBody">${!awaiting.length&&(r!==0||!known(c.open))?`<p class="rolePurpose">${esc(stationPurpose[actorName]||roles[r].desc)}</p>`:''}${body}</div>
     ${book||letter||tail?`<div class="sheetActions">${book}${letter}${tail}</div>`:''}
     ${activity(r)}
     ${stationHistory(r,mine)}

@@ -48,8 +48,8 @@ async function test() {
       assert(await page.evaluate(r=>{
         const purpose=document.querySelector('.rolePurpose'),task=document.querySelector('.paperBody h3');
         const feed=$('activity');
-        return seat===r&&purpose.innerText.trim()===stationPurpose[roles[r].name]&&task.innerText.trim()&&+feed.dataset.role===r&&
-          purpose.getBoundingClientRect().bottom<=task.getBoundingClientRect().top&&
+        return seat===r&&!purpose&&task.innerText.trim()&&+feed.dataset.role===r&&
+          document.querySelector('.actorHead h2').title===stationPurpose[roles[r].name]&&!document.querySelector('.sheetActions [data-letter="2"]')&&
           task.getBoundingClientRect().bottom<=feed.getBoundingClientRect().top;
       },role));
     }
@@ -76,6 +76,30 @@ async function test() {
     assert.equal(await page.locator('#ledger .wip').count(),4);
     assert.deepEqual(await page.evaluate(()=>[taskPosts.size,all('.loopBed').length,all('.gateHousing[data-gate=in]').length,all('.gateHousing[data-gate=out]').length]),[59,1,5,5]);
     assert.equal(await page.evaluate(()=>transfers.every(p=>p.visible)&&new Set(transfers.map(p=>p.start)).size===4),true);
+    // Selection and camera movement are independent. Each task and its
+    // receiving station show the same trip, even with no pointer on either.
+    const framing=()=>page.evaluate(()=>{
+      const box=$('factory').getBoundingClientRect();
+      return [box.x,box.y,box.width,box.height,{...camera}];
+    });
+    const shot=await framing();
+    assert.equal(await page.locator('.parcelGlass:not([hidden])').count(),4);
+    assert(await page.evaluate(()=>transfers.every(p=>{
+      const station=$('flightDeck').stations[p.to];
+      return station.timer.textContent===p.note.timer.textContent&&
+        station.bar.style.transform===p.note.bar.style.transform&&p.note.line.textContent.includes('→');
+    })));
+    await page.hover('.parcelGlass[data-cargo="1"]');
+    await page.waitForSelector('.stationGlass.endpoint[data-seat="1"]');
+    assert.equal(await page.locator('.stationGlass.endpoint').count(),2);
+    await page.click('.parcelGlass[data-cargo="1"]');
+    assert.match(await page.innerText('.taskRoute strong'),/#02\s+TASK/i);
+    assert.match(await page.innerText('#packetTravel'),/Arrives in/);
+    await page.click('#closeParcel');
+    await page.click('.dismissSheet');
+    assert.deepEqual(await framing(),shot);
+    await page.click('.stationGlass[data-seat="0"]');
+    assert.deepEqual(await framing(),shot);
     assert.equal(await page.getAttribute('#motionSound','aria-pressed'),'false');
     await page.click('#ledger [data-job="5"]');
     assert.match(await page.innerText('#activity'),/Builder activity/);

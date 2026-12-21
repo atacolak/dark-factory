@@ -1,10 +1,10 @@
 // Read-only projection of factory5/mandates (You see / You do / You post).
 // The ledger supplies times and observed outcomes. Nothing here can post to BAND.
 const contractWork={
-  Builder:['Set the service interface','Define the call the Optimizer must support.'],
-  Optimizer:['Specify the policy inputs','List the facts the policy needs at decision time and the decisions it can return.'],
-  Verifier:['Define acceptance checks','Turn each requirement into a testable condition before inspecting the implementation.'],
-  Evaluator:['Define how to score a plan','Give the Optimizer a scoring rule.']
+  Builder:['Set the service interface','Define the inputs, return type, policy switch and fallback for the Optimizer.'],
+  Optimizer:['Specify the policy inputs','List what the policy can see when choosing upgrades and what it can return.'],
+  Verifier:['Define acceptance checks','Turn the stage requirements into checks before reading the implementation.'],
+  Evaluator:['Define how to score a plan','Specify how to score a plan and what the policy is allowed to know.']
 };
 const runWork={
   'Reference build':['Build the reference service','Use the starting policy so both reviewers can test the same revision.','BUILD','assemble'],

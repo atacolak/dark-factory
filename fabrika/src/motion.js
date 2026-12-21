@@ -71,7 +71,6 @@ function shapeParcel(p){
 function setTravel(p,i){
   [p.railStart,p.railEnd]=planName==='original'?(travel[''+p.from+p.to]||[.235,.765]):[.30,.70];
   p.intake=motionOK();
-  p.tag=p.node.querySelector('.parcel-label');
   p.reply=p.from===p.e.r&&cycle().jobs.some(j=>j.end===p.e&&j.r===p.from);
   p.copy=p.reply&&!p.job&&p.to!==0;
   p.delay=0;
@@ -235,10 +234,7 @@ function atDock(p,at){
   const {clip,dx,dy,u,v,px,py,pull,ay}=dockPose(p,pos);
   const show=p.copy?clamp(pos/.04,0,1):1;
   p.slide=[u,v];p.pull=pull;
-  const label=show*clamp(loop?(ay<0?1.4-2.4*pull:4*(1-pull)):1-2.2*pull,0,1);
   p.node.style.pointerEvents=show?'':'none';
-  p.tag.style.opacity=label;
-  p.tag.style.pointerEvents=label?'':'none';
   const size=pairedPlan()?1:(p.copy?.76:1);
   p.caseScale=size;
   p.box.setAttribute('transform',`translate(${-u},${-v}) scale(${size})`);
@@ -450,8 +446,6 @@ function separateParcels(){
   for(const {p,w,h,s,dx,dy,rise} of visible){
     if(rise>4){
       p.box.style.clipPath='';
-      p.tag.style.opacity=Math.max(+p.tag.style.opacity,Math.min(1,(rise-4)/18)*p.box.style.opacity);
-      p.tag.style.pointerEvents='';
     }
     p.depthY=p.cy-p.crate[1]*s;
     p.cy-=rise;
@@ -483,11 +477,6 @@ function moveTraffic(){
     signal.style.transform=`scale(${.35+3.1*phase})`;
     signal.style.opacity=animate?Math.min(1,phase*12)*(1-phase):0;
   }
-  labels.forEach(([name,j],i)=>{
-    const text=$('state'+i);
-    if(text.textContent!==name){text.textContent=name;settle(text)}
-    $('fill'+i).setAttribute('width',j?181*completed(j):0);
-  });
   if(fixedGates)for(const d of fixedGates)lightRollers(d,-1);
   for(const p of transfers){
     const at=loop?clamp((clock-p.start)/(p.arrival-p.start),0,1):p.job?completed(p.job):progress;
@@ -504,8 +493,6 @@ function moveTraffic(){
         const a=p.sibling.node.transform.baseVal[0].matrix;
         const apart=Math.hypot(a.e-x,a.f-y);
         p.node.style.opacity=clamp((apart-14)/12,0,1);
-        p.tag.style.opacity*=clamp((apart-50)/14,0,1);
-        if(apart<=50)p.tag.style.pointerEvents='none';
         if(apart<=14)p.node.style.pointerEvents='none';
       }
       p.xy=[x,y];
@@ -521,11 +508,24 @@ function moveTraffic(){
     }
     if(p.release)p.release.style.setProperty('--load',Math.max(0,1-progress/.16));
   }
+  if(parcel&&$('packetTravel')){
+    const trip=loop&&transfers.find(p=>!p.local&&p.e===parcel.e&&p.to===parcel.to&&clock<p.arrival);
+    const target=$('packetTravel');
+    target.hidden=!trip;
+    if(trip){
+      const label=clock<trip.start?'Dispatch in':'Arrives in';
+      const time=elapsed((clock<trip.start?trip.start:trip.arrival)-clock);
+      if(target.firstChild.textContent!==label)target.firstChild.textContent=label;
+      if(target.lastChild.textContent!==time)target.lastChild.textContent=time;
+    }
+  }
   for(const row of all('[data-transit]')){
     const j=work.find(j=>j.end.i===+row.dataset.transit);
     if(j){
-      const text=inTravel(j)?'In transit':'Processing';
+      const p=transfers.find(t=>t.job===j),travel=inTravel(j);
+      const text=travel?(clock<p.start?'Queued':'Arrives in '+elapsed(p.arrival-clock)):'Processing';
       if(row.textContent!==text)row.textContent=text;
+      row.closest('.wip')?.classList.toggle('receiving',travel);
     }
   }
   if(!editing){separateParcels();alignFloor()}
@@ -543,7 +543,10 @@ function moveTraffic(){
   }
   for(const el of all('[data-bar]')){
     const job=cycle().jobs.find(j=>j.end.i===+el.dataset.bar);
-    if(job)el.style.transform='scaleX('+completed(job)+')';
+    if(job){
+      const trip=inTravel(job)&&transfers.find(p=>p.job===job);
+      el.style.transform='scaleX('+(trip?flightFraction(trip):completed(job))+')';
+    }
   }
 }
 function reactToRecord(e){

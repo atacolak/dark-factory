@@ -143,28 +143,16 @@ function segment(pts,t){
 const workNumber=j=>two(cycles.flatMap(c=>c.jobs).indexOf(j)+1);
 function cargo(route,i){
   const {from,to,e,name}=route;
-  const v=cycle().versions.findIndex(b=>b.e.h===e.h);
-  const payload=route.job&&e.k==='BUILD'?(to===3?'SPEC':'LOAD')+' '+(v+1):
-    ({OPEN:'TASK',CONTRACT:route.job?(to===2?'POLICY':'BUILD'):'TERMS',HANDOFF:'POLICY',NUDGED:'NUDGE',
-      ACCEPT:'ACCEPT',FAIL:'FAIL',FIX:'FIX',PASS:'PASS',BUILD:'BUILD '+(v+1),CLOSE:'CLOSE'}[e.k]||e.k);
   const ended=cycle().jobs.find(j=>j.end===e&&j.r===from);
   const serial=route.job||ended;
   const emitted=['CONTRACT','HANDOFF','ACCEPT','PASS','FAIL','CLOSE'].includes(e.k)&&!route.local;
   const ticket=serial?workNumber(serial):'';
-  const tag=emitted&&e.k==='CONTRACT'?'TERMS':e.k==='FAIL'?'× FAIL':e.k==='PASS'?'✓ PASS':e.k==='ACCEPT'?'✓ SPEC':payload;
-  const width=tag.length*8.2+13+(ticket?33:0);
   const color=emitted?'var(--ink)':'var(--accent)';
-  return `<g class="cargo" data-work="${ticket}" data-output="${emitted}" data-cargo="${i}" data-pin="cargo-${e.i}-${to}" role="button" tabindex="0" aria-label="${name} to ${roles[to].name}" style="color:${color}">
+  return `<g class="cargo" data-work="${ticket}" data-output="${emitted}" data-cargo="${i}" data-pin="cargo-${e.i}-${to}" role="button" tabindex="0" aria-label="${flightLabel(route)} · ${roles[from].name} to ${roles[to].name}" style="color:${color}">
 
     <ellipse fill="var(--ink)" opacity=".16" pointer-events="none"/>
     <g stroke="var(--ink)" stroke-width="1.3"></g>
-    <circle r="22" cy="-7"  fill="transparent"/>
-    <g class="parcel-label">
-      <rect y="11" x="${-width/2}" width="${width}" height="19" rx="2" fill="${emitted?`var(--ink)`:`var(--paper)`}" stroke="currentColor" stroke-width="1.25"/>
-      ${ticket?`<rect x="${-width/2}" y="11" width="33" height="19" rx="1.5" style="fill:var(--accent);stroke:none"/>
-        <text x="${16.5-width/2}" y="25" text-anchor="middle" font-family="Mono" font-size="13" font-weight="bold" style="fill:var(--ink)">#${ticket}</text>`:''}
-      <text x="${ticket?16.5:0}" y="25" text-anchor="middle" font-family="Mono" font-size="13" style="fill:${emitted?'var(--paper)':'var(--ink)'}">${tag}</text>
-    </g>
+    <circle r="22" cy="-7" fill="transparent"/>
   </g>`;
 }
 let transfers=[],work=[],labels=[],pace='story',progress=0;

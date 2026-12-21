@@ -1,7 +1,7 @@
 // Orthographic camera. Only the five stations and paths belong to this run.
 // The x,y drawings are in the floor's original projection. Undo that projection
 // before applying yaw and elevation. Captions stay in the screen plane.
-const camera={x:515,y:261,zoom:1,yaw:0,tilt:.48};
+const camera={x:515,y:281,zoom:1,yaw:0,tilt:.48};
 const home={...camera};
 const motionOK=()=>!matchMedia('(prefers-reduced-motion: reduce)').matches;
 const nearX=()=>plane(1,1)[1]>=0?1:-1;
@@ -35,8 +35,10 @@ function turnCamera(yaw,tilt,pivot=toFloor(camera.x,camera.y)){
 }
 function cameraState(){
   const c=camera;
-  if(Object.keys(home).every(k=>Math.abs(home[k]-c[k])<.0001))return {};
-  return {q:[Math.round(c.x),Math.round(c.y),Math.round(c.zoom*100),Math.round(c.yaw*10),Math.round(c.tilt*1000)].join(',')};
+  const composed=$('art').classList.contains('composed');
+  const frame=composed!==(seat>=0||!!parcel)?{g:+composed}:{};
+  if(Object.keys(home).every(k=>Math.abs(home[k]-c[k])<.0001))return frame;
+  return {...frame,q:[Math.round(c.x),Math.round(c.y),Math.round(c.zoom*100),Math.round(c.yaw*10),Math.round(c.tilt*1000)].join(',')};
 }
 function loadCamera(value){
   Object.assign(camera,home);
@@ -52,7 +54,7 @@ function cameraBox(){
   return [x-width/2,y-height/2-(exploded?15:0),width,height].join(' ');
 }
 const cameraKey=()=>[camera.yaw,camera.tilt,planRevision].join('-');
-let orbitMode=false,tracking=false,tracked=-1;
+let orbitMode=true,tracking=false,tracked=-1;
 const camButtons=[
   ['in','Zoom in','+','M5 12H19M12 5V19'],
   ['out','Zoom out','−','M5 12H19'],
@@ -70,7 +72,14 @@ function cameraTools(){
   return `<div class="camera" role="group" aria-label="Camera">
     ${camButtons.map(([kind,label,key,icon])=>`<button data-cam="${kind}" aria-label="${label}" aria-keyshortcuts="${key}" ${kind==='home'?'id="cameraHome"':''}
       ${kind==='layout'?'aria-expanded="false"':''}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${icon}"/></svg><span>${label}<kbd>${key}</kbd></span></button>`).join('')}
-    <output id="camZoom" aria-live="off"></output>
+    <button id="camZoom" aria-label="Camera angles and controls" data-cam="angles" aria-keyshortcuts="G" aria-expanded="false"></button>
+    <section id="cameraViews" hidden aria-label="Camera angles">
+      <div class="row"><b>Camera</b><button data-cam="angles" aria-label="Close camera controls">×</button></div>
+      <div class="angles"><button data-cam="home">Overview</button><button data-cam="top">Top</button><button data-cam="low">Low</button></div>
+      <p>Drag to orbit or pan. Right drag reverses the tool. Pinch or scroll to zoom.</p>
+      <dl><dt>W A S D</dt><dd>Move in current mode</dd><dt>Q / E</dt><dd>Turn</dd><dt>Shift / Ctrl</dt><dd>Zoom in / out</dd><dt>F / R</dt><dd>Frame selection / reset</dd><dt>H</dt><dd>Film view</dd></dl>
+      <div class="angles">${[1,2,3].map(n=>`<div><button data-take="${n}">View ${n}</button><button data-save="${n}" aria-label="Save camera angle ${n}">Save</button></div>`).join('')}</div>
+    </section>
   </div>`;
 }
 function camStatus(){
@@ -108,6 +117,32 @@ function zoomAt(zoom,x,y){
 function bindCamera(){
   const art=$('art'),points=new Map();
   let drag=null,dirty=0,suppress=false,timer=0,tween=0,wheelGoal=0;
+  // Frame the shot explicitly. Opening an inspector never moves the lens.
+  function compose(on){art.classList.toggle('composed',on)}
+  const takes=new Map();
+  for(let n=1;n<=3;n++){
+    try{
+      const pose=JSON.parse(localStorage.getItem('fabrika.camera.'+n));
+      if(pose&&Object.keys(home).every(k=>Number.isFinite(pose[k])))takes.set(n,pose);
+    }catch{}
+  }
+  function angles(open){
+    const pane=$('cameraViews');if(!pane)return;
+    pane.hidden=!open;$('camZoom').setAttribute('aria-expanded',String(open));
+    if(open)for(const b of pane.querySelectorAll('[data-take]'))b.disabled=!takes.has(+b.dataset.take);
+  }
+  function take(n,save){
+    if(save){
+      const pose={...camera,composed:art.classList.contains('composed')};
+      takes.set(n,pose);
+      try{localStorage.setItem('fabrika.camera.'+n,JSON.stringify(pose))}catch{}
+      toast('View '+n+' saved');
+      angles(!$('cameraViews').hidden);
+    }else if(takes.has(n)){
+      const {x,y,zoom,tilt,yaw,composed}=takes.get(n);
+      stopTracking();compose(composed);easeTo({x,y,zoom,tilt,yaw});angles(false);
+    }else toast('Use G to save this view');
+  }
   const queue=()=>{if(!dirty)dirty=requestAnimationFrame(()=>{dirty=0;paintCamera()})};
   function finish(){clearTimeout(timer);timer=setTimeout(keep,100)}
   function stopTracking(){
@@ -119,7 +154,8 @@ function bindCamera(){
     if(cursor)wheelGoal=next.zoom;
     if('yaw' in next)next={...next,yaw:from.yaw+(next.yaw-from.yaw+540)%360-180};
     function frame(now){
-      const t=motionOK()?1-Math.pow(1-clamp((now-start)/(cursor?130:245),0,1),3):1;
+      const u=motionOK()?clamp((now-start)/(cursor?140:600),0,1):1;
+      const t=cursor?1-(1-u)**3:u*u*(3-2*u);
       if(cursor)zoomAt(from.zoom+(next.zoom-from.zoom)*t,...cursor);
       else for(const k in next)camera[k]=from[k]+(next[k]-from[k])*t;
       if(pivot)turnCamera(camera.yaw,camera.tilt,pivot);
@@ -129,15 +165,15 @@ function bindCamera(){
     tween=requestAnimationFrame(frame);
   }
   function focus(i,zoom){
-    const [x,y]=ground(origins[i]);easeTo({x,y,zoom});
+    const [x,y]=ground(origins[i]);easeTo({x,y:y-36*vertical(),zoom});
   }
   hooks.follow=()=>{
     if(!tracking||mode!=='floor'||!$('factory')||drag||editing)return;
-    const i=seat>=0?seat:Math.max(0,log[idx].r);
+    const i=Math.max(0,log[idx].r);
     if(tracked!==i){tracked=i;focus(i,1.65)}
   };
   function clean(enabled){
-    if(enabled&&($('write').open||board||editing))return;
+    if(enabled&&($('write').open||document.body.classList.contains('placing')||editing))return;
     if(enabled){
       togglePlans(false);closeVersions();
       if(!$('todo').hidden)$('progress').click();
@@ -148,6 +184,8 @@ function bindCamera(){
   }
   if(!inDesk&&!embedded&&options.get('clean')==='1'&&!location.hash.includes('review='))clean(true);
   function command(cmd){
+    if(cmd==='angles'){angles($('cameraViews').hidden);return}
+    angles(false);
     if(cmd==='clean'){clean(!$('app').classList.contains('clean'));return}
     if(cmd==='layout')return;
     if(cmd==='pan'||cmd==='orbit'){orbitMode=cmd==='orbit';camStatus();return}
@@ -157,7 +195,13 @@ function bindCamera(){
       return;
     }
     stopTracking();
-    if(cmd==='focus')focus(seat>=0?seat:Math.max(0,log[idx].r),2);
+    if(['focus','home','low','top'].includes(cmd))compose(seat>=0||!!parcel);
+    if(cmd==='focus'){
+      const p=parcel&&transfers.find(t=>t.visible&&t.e===parcel.e&&t.to===parcel.to);
+      if(p) easeTo({x:p.cx,y:p.cy,zoom:2.3});
+      else focus(parcel?.to??(seat>=0?seat:Math.max(0,log[idx].r)),2);
+    }
+    if(cmd==='low')easeTo({...home,y:252,tilt:.36,yaw:-18,zoom:1.05});
     if(cmd==='home')easeTo(home);
     if(cmd==='top')easeTo({...home,y:281,tilt:.998,zoom:.60});
     if(cmd==='in'||cmd==='out')easeTo({zoom:camera.zoom*(cmd==='in'?1.35:1/1.35)});
@@ -165,34 +209,64 @@ function bindCamera(){
   }
   art.addEventListener('click',ev=>{
     if(suppress&&ev.detail&&ev.target.closest('.drawing')&&!ev.target.closest('.camera')){suppress=false;ev.stopImmediatePropagation();ev.preventDefault();return}
+    const shot=ev.target.closest('[data-save],[data-take]');
+    if(shot){take(+(shot.dataset.take||shot.dataset.save),!!shot.dataset.save);return}
     const cmd=ev.target.closest('[data-cam]')?.dataset.cam;
+    if(!cmd&&ev.target.closest('.drawing')&&!ev.target.closest('.camera'))angles(false);
     if(cmd)command(cmd);
     if(editing&&ev.target.closest('#factory'))ev.stopImmediatePropagation();
   },true);
-  const keys=new Set();let lastStep=0,frame=0;
-  const blocked=()=>!!drag||mode!=='floor'||$('write').open||$('modal').open||$('pair')?.open||document.hidden||
+  const keys=new Set();let lastStep=0,frame=0,modifierAt=0;
+  const blocked=()=>!!drag||editing||!onScreen||mode!=='floor'||$('write').open||$('modal').open||$('pair')?.open||document.hidden||
     document.activeElement?.matches('input,textarea,select,[contenteditable]')||document.body.classList.contains('placing');
   const val=key=>Number(keys.has('Key'+key)||keys.has('Arrow'+({W:'Up',A:'Left',S:'Down',D:'Right'})[key]));
+  function clearTravel(){
+    keys.clear();cancelAnimationFrame(frame);frame=0;lastStep=0;modifierAt=0;
+    art.classList.remove('orbiting');
+  }
   function travel(now){
-    frame=0;if(blocked())keys.clear();if(!keys.size)return;
-    const dt=lastStep?Math.min(.06,(now-lastStep)/1000):1/60;lastStep=now;
+    frame=0;
+    if(blocked()||!keys.size){clearTravel();return}
+    const dt=lastStep?clamp((now-lastStep)/1000,0,.06):1/60;lastStep=now;
     const dx=val('D')-val('A'),dy=val('S')-val('W');
-    const speed=390*dt/camera.zoom;
-    if(!orbitMode){camera.x+=dx*speed;camera.y+=dy*speed}
-    turnCamera(camera.yaw-((orbitMode?dx:0)+val('E')-val('Q'))*88*dt,camera.tilt-(orbitMode?dy*.73*dt:0));
-    cameraBounds();paintCamera();finish();frame=requestAnimationFrame(travel);
+    const down=k=>Number(keys.has(k+'Left')||keys.has(k+'Right'));
+    const zoom=now>=modifierAt?down('Shift')-down('Control'):0;
+    const yaw=(orbitMode?dx:0)+val('E')-val('Q'),pitch=orbitMode?dy:0;
+    if(dx||dy||yaw||zoom){
+      stopTracking();
+      const speed=410*dt/(camera.zoom*Math.max(1,Math.hypot(dx,dy)));
+      if(!orbitMode){camera.x+=dx*speed;camera.y+=dy*speed}
+      if(yaw||pitch)turnCamera(camera.yaw-yaw*83*dt,camera.tilt-pitch*.82*dt);
+      camera.zoom*=Math.exp(zoom*dt*1.16);cameraBounds();
+      art.classList.toggle('orbiting',!!(yaw||pitch));
+      paintCamera();finish();
+    }
+    frame=requestAnimationFrame(travel);
   }
   window.addEventListener('keydown',e=>{
+    if(e.key==='Escape'&&$('cameraViews')&&!$('cameraViews').hidden){
+      e.stopImmediatePropagation();angles(false);return;
+    }
     if(e.key==='Escape'&&!drag&&$('app').classList.contains('clean')&&!parcel&&seat<0&&
       !$('modal').open&&!$('write').open&&!$('pair')?.open&&$('planPanel')?.hidden){
       e.stopImmediatePropagation();clean(false);return;
     }
-    if(blocked()||e.defaultPrevented||e.ctrlKey||e.altKey||e.metaKey||e.isComposing)return;
-    if(/^(Key[WASDQE]|Arrow(Left|Right|Up|Down))$/.test(e.code)){
-      e.preventDefault();e.stopImmediatePropagation();
-      if(!keys.size){stopTracking();lastStep=0}
-      keys.add(e.code);if(!frame)frame=requestAnimationFrame(travel);return;
+    if(blocked()||e.defaultPrevented||e.isComposing)return;
+    const mod=/^(Shift|Control)(Left|Right)$/.test(e.code);
+    if(e.altKey||e.metaKey||e.ctrlKey&&!mod){clearTravel();return}
+    if(/^Digit[123]$/.test(e.code)){
+      clearTravel();if(!e.repeat)take(+e.code.slice(-1),e.shiftKey);return;
     }
+    if(e.code==='KeyG'){clearTravel();if(!e.repeat)command('angles');return}
+    if(mod||/^(Key[WASDQE]|Arrow(Left|Right|Up|Down))$/.test(e.code)){
+      if(!mod){e.preventDefault();e.stopImmediatePropagation()}
+      if(e.repeat)return;
+      if(mod)modifierAt=performance.now()+115;
+      keys.add(e.code);
+      if(!frame)travel(performance.now());
+      return;
+    }
+    clearTravel();
     const item=camButtons.find(b=>e.code==='Key'+b[2]);
     const cmd=item?.[0]||({'+':'in','=':'in','-':'out'})[e.key];
     if(cmd&&!e.repeat){
@@ -200,15 +274,17 @@ function bindCamera(){
       if(cmd==='layout')togglePlans($('planPanel').hidden);else command(cmd);
     }
   },true);
-  window.addEventListener('keyup',e=>keys.delete(e.code));
+  window.addEventListener('keyup',e=>{if(keys.delete(e.code)&&!keys.size)clearTravel()});
+  document.addEventListener('visibilitychange',clearTravel);
+  window.addEventListener('blur',clearTravel);
   window.addEventListener('blur',()=>{keys.clear();cancelDrag()});
   window.addEventListener('keydown',e=>{
     if(drag&&e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();cancelDrag()}
   },true);
-  const onMap=e=>e.target.closest('#factory')&&!document.body.classList.contains('placing');
+  const onMap=e=>(e.target.matches('.drawing')||e.target.closest('#factory,#flightDeck'))&&!document.body.classList.contains('placing');
   art.addEventListener('wheel',e=>{
     if(!onMap(e))return;
-    e.preventDefault();if(drag)return;
+    e.preventDefault();clearTravel();if(drag)return;
     const goal=wheelGoal||camera.zoom;stopTracking();
     const unit=e.deltaMode===1?16:e.deltaMode===2?110:1;
     const dx=e.deltaX*unit,dy=e.deltaY*unit;
@@ -244,10 +320,11 @@ function bindCamera(){
   function cancelDrag(){
     if(drag?.edit)endMove(drag.edit,false);
     drag?.layer.classList.remove('dragging');
-    drag=null;points.clear();suppress=false;
+    art.classList.remove('orbiting');drag=null;points.clear();suppress=false;
   }
   art.addEventListener('pointerdown',e=>{
     if(!onMap(e)||points.size>=2)return;
+    clearTravel();
     cancelAnimationFrame(tween);wheelGoal=0;
     if(drag?.edit)endMove(drag.edit,false);
     points.set(e.pointerId,{x:e.clientX,y:e.clientY});
@@ -279,7 +356,8 @@ function bindCamera(){
       camera.x=x-(g.x-drag.cx)*unit;
       camera.y=y-(g.y-drag.cy)*unit+(exploded?15:0);
     }else if(drag.rotate!==orbitMode){
-      turnCamera(camera.yaw-dx*.25,camera.tilt+dy*.0022);
+      turnCamera(camera.yaw-dx*.258,camera.tilt+dy*.0026);
+      art.classList.add('orbiting');
       Object.assign(drag,g);
     }else{
       camera.x=drag.startX-dx/drag.scale;camera.y=drag.startY-dy/drag.scale;
@@ -290,7 +368,7 @@ function bindCamera(){
     if(!drag||!points.delete(e.pointerId))return;
     if(points.size){Object.assign(drag,anchor());return}
     if(drag.edit)endMove(drag.edit,e.type==='pointerup');
-    drag.layer.classList.remove('dragging');drag=null;finish();
+    drag.layer.classList.remove('dragging');art.classList.remove('orbiting');drag=null;finish();
   }
   for(const event of ['pointerup','pointercancel'])window.addEventListener(event,end);
   art.addEventListener('lostpointercapture',e=>{if(e.target===drag?.layer)end(e)});
@@ -298,7 +376,7 @@ function bindCamera(){
 }
 
 
-// Keep the inspector's reading width fixed while the floor expands into its track.
+// A movable inspector shares the scene without resizing the projection.
 const inspectorPane=(()=>{
   const main=$('main'),detail=$('detail'),grip=document.createElement('div');
   grip.id='paneGrip';grip.tabIndex=0;
@@ -309,19 +387,40 @@ const inspectorPane=(()=>{
   grip.title='Drag to resize · Double-click to reset';
   main.append(grip);
   const min=304;
-  let preferred=null,width=0,max=0,drag=null,previous,timer;
+  let preferred=null,width=0,max=0,drag=null,previous,timer,offset=0,move=null;
+  const pin=value=>{
+    offset=clamp(value,0,Math.max(0,main.clientWidth-width-20));
+    main.style.setProperty('--dockShift',offset+'px');
+    if($('factory'))$('factory').labelKey=null;
+  };
+  detail.addEventListener('pointerdown',e=>{
+    if(e.button||e.target.closest('button,summary,a')||!e.target.closest('.sheet>.row,.taskRoute')||
+      innerWidth<=800||document.body.classList.contains('placing'))return;
+    move={id:e.pointerId,x:e.clientX,offset};
+    detail.setPointerCapture(e.pointerId);main.classList.add('movingPane');
+  });
+  detail.addEventListener('pointermove',e=>{
+    if(move?.id!==e.pointerId)return;
+    pin(move.offset+move.x-e.clientX);alignFloor();
+  });
+  detail.addEventListener('lostpointercapture',()=>{move=null;main.classList.remove('movingPane')});
+  detail.addEventListener('dblclick',e=>{
+    if(e.target.closest('.sheet>.row,.taskRoute')&&!e.target.closest('button')){pin(0);alignFloor()}
+  });
   function size(value){
     preferred=value;
     const available=main.clientWidth;
+    const prev=offset;
     max=Math.max(min,Math.min(860,available-390,Math.floor(available*.55)));
-    const next=clamp(Math.round(value??Math.min(560,available*.31)),min,max);
+    const next=clamp(Math.round(value??Math.min(435,available*.315)),min,max);
     grip.setAttribute('aria-valuemax',max);
-    if(next===width)return;
-    width=next;
+    if(next===width){pin(prev);return}
+    width=next;pin(prev);
     main.style.setProperty('--paneWidth',width+'px');
     grip.setAttribute('aria-valuenow',width);
     grip.setAttribute('aria-valuetext',width+' pixels');
     if(board)hooks.render?.();
+    if($('factory'))alignFloor();
   }
   grip.setAttribute('aria-valuemin',min);
   new ResizeObserver(()=>size(preferred)).observe(main);
@@ -355,6 +454,7 @@ const inspectorPane=(()=>{
       timer=setTimeout(()=>main.classList.remove('paneSlide'),270);
     }
     previous=wide;
+    if($('factory'))$('factory').labelKey=null;
     main.classList.toggle('wide',wide);
     detail.hidden=wide;
     detail.inert=wide;

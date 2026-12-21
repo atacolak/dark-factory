@@ -42,16 +42,17 @@ function packetBody(e,to,job){
   const a=job&&operation(job),end=job?.end,answer=a?.observed;
   const source=job?e:cycle().jobs.find(j=>j.end===e)?.start;
   const msg=(x,label)=>x&&known(x)&&taskPosts.has(x)?`<button data-post="${x.i}" aria-expanded="false">${label}</button>`:'';
-  const description=a?a.brief:receiptText(e);
+  const description=a?esc(a.brief):receiptText(e);
   const name=a?a.title:{ACCEPT:'Requirements met',PASS:'Load test passed',FAIL:'Load test failed',CONTRACT:'Terms sent',BUILD:'Build submitted',HANDOFF:'Policy sent',CLOSE:'Stage closed',FIX:'Repair requested',NUDGED:'Reminder sent'}[e.k]||outcome(e);
-  const lead=a?msg(e,e.k==='OPEN'?'Brief':outcome(e)+' message'):msg(e,'Message');
+  const lead=a?msg(e,e.k==='OPEN'?'Source':outcome(e)+' message'):msg(e,'Message');
   const other=job?msg(answer,'Read reply'):msg(source,'Request');
   return `<h3>${esc(name)}</h3>
+    <p class="packetAim">${description}</p>
     ${job?`<div class="workmeter" aria-hidden="true"><i data-bar="${end.i}"></i></div>`:''}
+    <div id="packetTravel" hidden><span></span><time></time></div>
     ${taskNav(e,to,job)}
     <div class="packetActions"><button id="taskToggle" aria-controls="taskInfo" aria-expanded="false">Details</button>${lead}${other}</div>
     <div id="taskInfo" hidden>
-      <p>${description}</p>
       ${e.h?`<div class="row">Revision <code>${e.h}</code></div>`:''}
       <div class="row">${e.k==='OPEN'?'Stage opened':'Recorded'} <code>${e.bound?'≤ ':''}${e.t}</code></div>
       ${job&&e.k==='OPEN'&&taskPosts.has(e)?`<div class="row">Brief sent <code>${taskPosts.get(e).at.slice(0,8)}</code></div>`:''}
@@ -83,9 +84,10 @@ function paintParcel(){
   const {e,to,from,job}=parcel;
   const linked=job||cycle().jobs.find(j=>j.end===e&&j.r===from);
   const number=linked?'#'+workNumber(linked)+'  ':'';
-  const heading=number+(job&&e.r===to?roles[to].name+' · In station':roles[from].name+' → '+roles[to].name);
+  const heading=number+flightLabel({...parcel,local:job&&e.r===to});
+  const route=job&&e.r===to?roles[to].name+' · In station':roles[from].name+' → '+roles[to].name;
   const html=`<div class="taskRoute">
-    <button data-seat="${job?to:from}" title="Inspect ${roles[job?to:from].name}">${heading}</button>
+    <button data-seat="${job?to:from}" title="Inspect ${roles[job?to:from].name}"><strong>${heading}</strong> ${route}</button>
     <button id="closeParcel" aria-label="Close preview">×</button></div>`+packetBody(e,to,job);
   const pin='packet-'+e.i+'-'+to,changed=box.dataset.pin!==pin||!box.source;
   box.dataset.pin=pin;

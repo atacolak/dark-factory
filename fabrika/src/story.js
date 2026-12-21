@@ -17,26 +17,14 @@ function storyTitle(e){
 // transfers and their SVG elements, even when the record hasn't changed.
 function storyFocus(){
   const focus=editing?-1:seat;
-  const connected=new Set([focus]);
-  const belts=$('belts').children,ports=$('ports').children;
-  if(focus>0)transfers.forEach(({from,to,node},i)=>{
-    if(from===focus||to===focus){
-      connected.add(from);connected.add(to);
-      return;
-    }
-    // Keep the original transfer indices for motion and packet inspection.
-    for(const part of [belts[i],ports[2*i],ports[2*i+1],node]){
-      if(part)part.style.display='none';
-    }
-  });
-  for(const dock of all('.rearIntake'))dock.style.display=transfers[+dock.dataset.transfer]?.node.style.display||'';
+  // A selected station is a highlight. Other freight is still in motion.
   const opening=log[idx]===cycles[0].open;
   const tasks=['','Interface','Inputs','Checks','Scoring'];
   for(const machine of all('#factory .machine')){
     const r=+machine.dataset.seat;
     machine.style.transition=motionOK()?'opacity .24s ease, color .24s ease':'none';
     machine.style.opacity='';
-    machine.classList.toggle('muted',focus>0&&!connected.has(r));
+    machine.classList.toggle('muted',false);
     machine.classList.toggle('context',focus>=0&&focus!==r);
     if(opening&&labels[r][1]?.start===log[idx]){
       labels[r][0]=tasks[r];
@@ -59,7 +47,7 @@ function storyFocus(){
   $('waiting').innerHTML=job?
     `<button class="response" data-go="${job.end.i}"><span>${esc(roles[job.from].name)} → ${esc(roles[seat].name)}</span>
       <code>Jump to reply · ${esc(job.end.t)} →</code></button>`:
-    `<button class="response" data-action="trace">${esc(roles[seat].name)} · History</button>`;
+    `<button class="response" data-action="trace">Stage records</button>`;
 }
 window.addEventListener('DOMContentLoaded',()=>{
   const previousRender=hooks.render,main=$('main');
@@ -90,7 +78,7 @@ window.addEventListener('DOMContentLoaded',()=>{
       if(playing&&idx<log.length-1)togglePlay();
       return;
     }
-    const station=ev.target.closest('.machine[data-seat]');
+    const station=ev.target.closest('.machine[data-seat],.stationGlass');
     if(!station||+station.dataset.seat!==seat)return;
     ev.stopPropagation();
     actions.follow();

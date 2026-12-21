@@ -45,6 +45,7 @@ function restore(h){
   usePlan(q.get('l')||'split',false);loadCamera(q.get('q'));readParcel(q.get('c'));
   const e=log[idx];clock=clamp(+q.get('t')||e.time,e.time,Math.max(e.time,(log[idx+1]?.time??last+1)-1));
   seat=q.has('r')&&roles[+q.get('r')]?+q.get('r'):-1;
+  $('art').classList.toggle('composed',q.has('g')?q.get('g')==='1':seat>=0||!!parcel);
   progress=clamp((clock-e.time)/Math.max(1,(log[idx+1]?.time??clock)-e.time),0,1);
   exploded=q.get('x')==='1';
   mode=q.get('v')==='overview'?'overview':'floor';
@@ -82,7 +83,7 @@ function bars(){
 function floor(){
   return `<div class="plate-top"><div><h1 id="scene"></h1><div id="goal"></div></div>
   </div>
-    <div class="drawing">${drawFloor()}${cameraTools()}</div>
+    <div class="drawing">${drawFloor()}<div id="flightDeck"></div>${cameraTools()}</div>
     ${planPanel()}
     <div class="shipping" data-pin="handoff"><div id="sequence"></div><div id="storyNotice" role="status" aria-live="polite" hidden></div><div id="waiting"></div></div>`;
 }
@@ -349,7 +350,7 @@ function bind(){
   $('progress').onclick=()=>{$('todo').hidden=!$('todo').hidden;$('progress').setAttribute('aria-expanded',String(!$('todo').hidden))};
   $('sources').onclick=()=>modal('Sources / '+VER,`<h2>Exposure · BAND Run 08</h2><p class="lead">One human dispatch, five agents and four stages. A reconstruction of the run on 21 December 2026.</p>
     <h3>What the clock shows</h3><p>${log.length} records from the four stage ledgers, the archive summary and 52 agent commits. Activity shows 1,794 tool calls from the same room, with result times for 1,793 matches. Select a tool to see its recorded start, result time and, when available, a public command or file name. Command arguments and output stay private. Packet details include 59 redacted agent messages from the separate Exposure-10 export. The clock starts at the ledger opening, which precedes the first assignment by 7 seconds. Numbers on boxes identify paired work in the replay. The case label identifies its contents. Orange marks work, builds and failures. Gray marks returned terms and results. The four assignment copies leave in sequence for readability. Movement and intake are illustrative. A reply leaves at its recorded time. The Conductor checks it off at the receiving gate. A recorded contract can start work inside a station without a new dispatch. Nudge times are precise to the minute. The FIX timestamp is an upper bound from Git. The final sender is unknown.</p>
-    <p>The five lanes run from Conductor to Evaluator in station number order. Story playback compresses long intervals and holds short events. The timer counts down to the recorded reply and includes waiting. SPEC and LOAD carry the build number. The Conductor’s ledger can lag behind the reply until its next commit. The belts show selected handoffs from the role contracts. Travel times are illustrative. Station progress runs from intake to the recorded reply. The recorded times come from the archive. Pale ticks indicate commits and dark ticks indicate records. The accent marks activity, the failed check and the repair. Select a station for its trace or a package to inspect its destination. Ledger excerpts are selected from the recorded Git revisions.</p>
+    <p>The five lanes run from Conductor to Evaluator in station number order. Story playback compresses long intervals and holds short events. The package and the receiving station count down to the same illustrated arrival. The station then counts down to the recorded reply, including any waiting. SPEC and LOAD carry the build number. The Conductor’s ledger can lag behind the reply until its next commit. The belts show selected handoffs from the role contracts. Travel times are illustrative. Station progress runs from intake to the recorded reply. The recorded times come from the archive. Pale ticks indicate commits and dark ticks indicate records. The accent marks activity, the failed check and the repair. Select a station for its trace or a package to inspect its destination. Ledger excerpts are selected from the recorded Git revisions.</p>
     <h3>What can be verified</h3><p>All four closing trees match the archived stage folders. Policy files match their handoffs. Every performance number here comes from the team’s Evaluator. Official scores are unknown.</p>
     <p><code>factory5 · archive ${DATA.archive} · band-run8-2026-12-21<br>README.md · agent-history.bundle · ledger-1…4.md</code></p>
     ${hosted?`<a class="hollow" href="${esc(location.pathname+location.search)}" download="Fabrika.html">Download offline replay ↓</a>`:''}`,'sources');

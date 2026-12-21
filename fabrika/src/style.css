@@ -271,7 +271,7 @@ details[open]>summary:is(.traceBar,.tracePath)::after{content:'−'}
 #bars:before{position:absolute;content:'';inset:0 0 21px;background:repeating-linear-gradient(180deg,transparent 0 11px,#19191915 11px 12px);z-index:1;pointer-events:none}
 #bars>i{z-index:1}#bars .cursor{z-index:2}
 @media(max-width:800px){#track{margin-left:55px}#laneNames{width:54px;left:-55px}#laneNames button{font-size:9px}
- #peek{font-size:9px}.parcel-label{display:none}
+ #peek{font-size:9px}
 }
 @media(max-width:580px){#scene{font-size:24px}.plate-top{min-height:67px}}
 /* Shared versions, palette and comparison */
@@ -360,7 +360,7 @@ body:has(#app.clean.front) #arrival{display:none}
 @media(prefers-reduced-motion:reduce){#app.clean .drawing .camera,#app.clean #controls{transition:none}}
 
 #factory .machine:is(.selected,:hover,:focus-visible) .unit{transform:none}
-#art.editing .machine .wire,#art.editing .machine .caption > :nth-child(n+5),#art.editing .parcel-label{display:none}
+#art.editing .machine .wire,#art.editing .machine .caption > :nth-child(n+5){display:none}
 #art.editing .machine .caption rect:first-child{height:32px;width:127px;stroke:none}
 #art.editing .machine[data-seat="1"] .caption rect:first-child,#art.editing .machine[data-seat="3"] .caption rect:first-child{width:98px}
 #art.editing .machine .caption text:nth-child(4){font-size:21px}
@@ -402,9 +402,6 @@ body.embedded .camera{display:none}
 #factory .machine{transition:color .24s ease}
 .machine .halo,.machine .wire,.machine .waitbase{transition:opacity .2s ease,stroke .2s ease}
 #factory .machine.selected .caption rect:first-child{stroke-width:1.6}
-#factory .cargo.tracked .parcel-label rect{fill:var(--ink);stroke:var(--paper)}
-#factory .cargo.tracked .parcel-label text{fill:var(--paper)}
-#factory .cargo.tracked circle{stroke:var(--accent);stroke-width:1.4;stroke-dasharray:4 3}
 #packagePreview{position:absolute;z-index:2;top:clamp(88px,12vh,128px);right:calc(1.65vw + 8px);width:clamp(278px,23vw,350px);padding:11px 16px 15px;background:var(--paper);border:1px solid var(--ink);border-top:3px solid var(--accent);box-shadow:0 6px 20px #1919191c;max-height:calc(100% - 110px);overflow:auto;font:14px/1.35 Sans,sans-serif}
 #packagePreview[data-side=left]{left:clamp(48px,5vw,76px);right:auto}
 #packagePreview .row{margin:4px 0}
@@ -462,7 +459,7 @@ body.embedded #art .plate-top{min-height:0}
 .reply .jobLink:hover,.output .link:hover{text-decoration:underline;color:var(--ink)}
 @media(max-width:580px){#art .drawing:has(+ #packagePreview:not([hidden])){margin-bottom:0}}
 
-@media(max-width:800px){#factory.near .parcel-label{display:block}#factory.near .machine .caption text:nth-child(5){font-size:15px}}
+@media(max-width:800px){#factory.near .machine .caption text:nth-child(5){font-size:15px}}
 /* Camera and editable floor */
 #art .drawing{margin-block:8px;container-type:size}
 #art #factory{overflow:hidden}
@@ -681,8 +678,6 @@ body.split{background:var(--fog)}
 #flowCompare button{padding:7px 10px;font-size:13px}
 #flowCompare [aria-pressed=true]{color:var(--paper);background:var(--ink)}
 #flowCompare [aria-pressed=true][data-layout=split]{box-shadow:inset 0 -2px 0 var(--accent)}
-#factory .cargo.tracked[data-output=false] .parcel-label rect:first-child{fill:var(--paper);stroke:var(--ink);stroke-width:1.6}
-#factory .cargo.tracked[data-output=true] .parcel-label rect:first-child{fill:var(--ink);stroke:var(--accent);stroke-width:1.6}
 .traceMail .archive{margin:.65em 0;flex-wrap:wrap}
 @media(max-width:1150px){.floor-actions{flex-direction:column;align-items:end}.floor-actions button{border:none;padding:2px 5px}#flowCompare button{font-size:12px;padding:6px}}
 @media(max-width:1000px){#flowCompare button{font-size:11px;padding:5px}#flowCompare{margin:0 3px}#brand span{display:none}}
@@ -749,10 +744,7 @@ body.split{background:var(--fog)}
 #factory .machine:not(.selected) .halo{opacity:0}
 #factory .machine:is(.selected,:hover) .halo{stroke:var(--accent);opacity:1}
 #factory .machine:is(.selected,:hover) .caption rect:nth-child(2){fill:var(--accent)}
-#factory .cargo .parcel-label{pointer-events:visiblePainted}
-#factory .cargo .parcel-label[style*="visibility: hidden"]{pointer-events:none}
 #factory .runningbelt{stroke-width:4;stroke-dasharray:7 12}
-#factory .cargo.tracked circle{stroke-width:2.5;stroke-dasharray:none}
 @media(max-width:1150px){#art .plate-top .floor-actions button{padding:1px 6px}}
 @media(max-width:800px){#art .plate-top .floor-actions{max-width:95px;align-items:end}#art .plate-top .floor-actions button{font-size:11px;white-space:nowrap}#storyNotice .openNotice{font-size:11px;gap:6px}#storyNotice .openNotice b{font-size:10px;padding:6px}
 #art #storyNotice .dismissNotice{padding:2px 6px;margin-left:1px}#art .plate-top #scene{font-size:clamp(20px,5.2vw,26px)}}
@@ -797,9 +789,7 @@ body.split{background:var(--fog)}
 #factory .machine .motionRim{stroke:var(--accent);stroke-width:3}
 #factory .gateHousing .roller{stroke:var(--sub);stroke-width:2}
 #factory .gateHousing .roller[stroke="var(--accent)"]{stroke:var(--accent)}
-#factory .cargo.tracked circle{stroke-width:2.2}
 #factory .cargo:is(:hover,:focus-visible){filter:none}
-#factory .cargo:is(:hover,:focus-visible) circle{stroke:var(--ink);stroke-width:2}
 #art:not(.editing) .drawing{margin-top:5px}
 #app:not(.clean) #art .plate-top h1{font-size:clamp(27px,2.3vw,44px);text-wrap:balance}
 #art .floor-actions button{color:var(--sub);font-size:12px}
@@ -1055,24 +1045,10 @@ body.split{background:var(--fog)}
 #factory .machine.muted .caption text.due[text-anchor]{fill:var(--ink)}
 #factory .machine .caption.detail rect:first-child{stroke:var(--rim);stroke-width:1}
 #factory .leader{stroke:var(--ink);opacity:.45;stroke-width:.8;vector-effect:non-scaling-stroke}
-#factory .cargo .parcel-label{display:block}
-#factory .cargo .parcel-label .transitCard{fill:var(--paper);stroke:var(--ink);stroke-width:1}
-#factory .cargo .parcel-label .transitTitle{fill:var(--ink);font:14px Bold}
-#factory .cargo .parcel-label .transitRoute{fill:var(--sub);font:12.5px Sans}
-#factory .cargo .parcel-label .transitTime{fill:var(--ink);font:12px Mono}
 
-#factory .cargo.tracked .parcel-label .previewNote .transitCard{fill:var(--paper);stroke:var(--ink)}
-#factory .cargo.tracked .parcel-label .previewNote text{fill:var(--ink)}
-#factory .cargo.tracked .parcel-label > text:last-child{fill:var(--paper)!important}
 #factory .machine .caption.strip rect:first-child{width:144px;height:47px}
 #factory .machine .caption.strip :is(.mapStatus,.due){display:none}
 #factory .machine .caption.strip rect[y="56"]{transform:translateY(-26px) scaleX(.73)}
-#factory .cargo .parcel-label.short > :is(rect + rect,text:not(:last-child)){display:none}
-#factory .cargo .parcel-label.short > text:last-child{transform:translateX(-16.5px)}
-#factory .cargo .parcel-label.short > rect:first-of-type{transform:scaleX(var(--short-scale))}
-/* The dark reply treatment belongs to the ticket, never to the whole note. */
-#art #factory .cargo.tracked .previewNote > rect.transitCard{fill:var(--paper);stroke:var(--ink)}
-#art #factory .cargo.tracked .parcel-label > rect:first-of-type{fill:var(--ink);stroke:var(--ink)}
 
 #paneGrip{display:none}
 @media(min-width:801px){
@@ -1186,9 +1162,12 @@ body.split{background:var(--fog)}
 #art .plate-top #goal{font:14px/1.35 Sans;color:var(--sub);margin:4px 0 0;min-height:0;text-wrap:pretty}
 #art .plate-top{min-height:0}
 @media(min-width:801px){
-  #app:not(.clean) #art[data-mode=floor]:not(.editing){padding-top:0;grid-template-rows:minmax(0,1fr) auto;container-type:size}
-  #app:not(.clean) #art:not(.editing) :is(.plate-top,.drawing){grid-area:1/1;margin:0}
-  #app:not(.clean) #art:not(.editing) .plate-top{
+  #app #art[data-mode=floor]:not(.editing){padding-top:0;grid-template-rows:minmax(0,1fr) 44px;container-type:size}
+  #app #art[data-mode=floor]:not(.editing) .shipping{min-height:0;padding-top:5px}
+  #app.clean #art:not(.editing) #scene{font-size:clamp(24px,2.3vw,46px)}
+  #app.clean #art:not(.editing) #goal{font-size:clamp(14px,1vw,18px)}
+  #app #art:not(.editing) :is(.plate-top,.drawing){grid-area:1/1;margin:0}
+  #app #art:not(.editing) .plate-top{
     align-self:start;justify-self:start;pointer-events:none;z-index:1;
     width:min(42cqw,440px);padding:14px 0 6px;
     text-shadow:0 0 6px var(--paper),0 0 3px var(--paper),0 0 2px var(--paper)
@@ -1233,4 +1212,149 @@ body.split{background:var(--fog)}
 }
 @media(max-width:420px){
   body:not(.embedded) #app:not(.clean) #art:not(.editing) .drawing{height:calc(52vw + 141px);padding-top:98px}
+}
+
+/* Screen-space glass floats on the same projected scene as the gate it describes. */
+#flightDeck{position:absolute;inset:0;pointer-events:none;isolation:isolate}
+#art.editing #flightDeck,#flightDeck button[hidden],#cameraViews[hidden]{display:none!important}
+#flightDeck button{
+  position:absolute;top:0;left:0;box-sizing:border-box;display:grid;grid-template-columns:minmax(0,1fr) auto;
+  align-content:center;align-items:baseline;text-align:left;padding:4px 8px 6px;gap:1px 3px;
+  color:var(--ink);background:linear-gradient(145deg,#ffffffce,#f5f2e980 65%,#fffdf49c);
+  border:1px solid #fffdf4e6;border-bottom-color:#19191929;
+  backdrop-filter:blur(4px) saturate(1.2);-webkit-backdrop-filter:blur(4px) saturate(1.2);
+  box-shadow:0 1px 4px #19191913,0 0 0 1px #19191918,inset 0 1px #ffffffd9;
+  border-radius:7px;pointer-events:auto;touch-action:none;white-space:nowrap;cursor:pointer;
+  transition:box-shadow .17s,border-color .17s,background-color .17s
+}
+#flightDeck .stationGlass{width:135px;height:46px}
+#flightDeck time{font:11px/1.1 Mono;color:var(--sub)}
+#flightDeck .labelLine{font:12px/1.25 Sans;grid-column:1/-1;overflow:hidden;text-overflow:ellipsis}
+#flightDeck .stationGlass b{font:17px/1.05 Head}
+#flightDeck .stationGlass b:before{content:'';display:inline-block;width:5px;height:5px;border-radius:100%;background:var(--sub);margin:0 5px 3px 0}
+#flightDeck .busy b:before,#flightDeck .selected b:before{background:var(--accent);box-shadow:0 0 0 2px #fe4c0615}
+.glassMeter{position:absolute;bottom:3px;left:8px;right:8px;height:2px;overflow:hidden;background:#19191920;border-radius:1px}
+.glassMeter i{display:block;height:100%;background:var(--accent);transform-origin:left}
+.stationGlass:not(.busy) .glassMeter i{background:var(--sub)}
+#flightDeck .parcelGlass{width:158px;height:52px;padding:4px 7px 6px;background:linear-gradient(155deg,#fffdf8ed,#f5f2e9cf);z-index:2}
+#flightDeck .parcelGlass:after{content:'';position:absolute;top:100%;left:var(--stem-x);height:var(--stem-h);width:1px;background:var(--ink);opacity:.53;transform-origin:0 0;transform:rotate(var(--stem-angle));pointer-events:none}
+#flightDeck .flightType{font:11px/1.15 Mono;text-transform:uppercase;justify-self:start}
+#flightDeck .flightType:before{content:'';display:inline-block;width:6px;height:6px;background:var(--accent);margin-right:5px;vertical-align:1px}
+#flightDeck .return .flightType:before{background:var(--ink)}
+#flightDeck .parcelGlass b{grid-column:1/-1;font:14px/1.1 Bold}
+#flightDeck .parcelGlass .labelLine{font-size:11px;color:var(--sub)}
+#flightDeck button:is(:hover,.pointed,.selected,.endpoint){z-index:3;box-shadow:0 2px 9px #1919191a,0 0 0 1px var(--accent),inset 0 1px #fff;background-color:#fff9}
+#flightDeck .pointed:after{opacity:1;background:var(--accent);width:1.5px}
+#art #factory .cargo circle{stroke:none;fill:transparent}
+#art #factory .cargo{filter:none}
+#factory .cargo>g{transition:filter .15s}
+#factory .cargo.pointed>g{filter:drop-shadow(0px 0px 2px var(--accent))}
+#art #factory .runningbelt.subdued{opacity:.16}
+#art #factory .runningbelt.pointed{opacity:1;stroke:var(--accent);stroke-width:7}
+#flightDeck.narrow .stationGlass{width:110px;height:41px;padding-inline:6px}
+#flightDeck.narrow .stationGlass b{font-size:15px}
+#flightDeck.narrow .labelLine{font-size:11px}
+#flightDeck.narrow .parcelGlass{width:124px;height:45px;padding:2px 5px 4px;gap:0 2px}
+#flightDeck.narrow .parcelGlass b{font-size:13px}
+#flightDeck.narrow :is(.parcelGlass .labelLine,time,.flightType){font-size:9.5px}
+#flightDeck.phone .stationGlass{width:86px;height:35px;padding:3px 4px 5px}
+#flightDeck.phone .stationGlass b{font-size:12px}
+#flightDeck.phone .stationGlass b:before{display:none}
+#flightDeck.phone .parcelGlass{width:110px;height:40px;padding:2px 4px 4px;gap:0}
+#flightDeck.phone .parcelGlass b{font-size:11px}
+#flightDeck.phone :is(.parcelGlass .labelLine,time,.flightType,.labelLine){font-size:8px}
+#flightDeck.phone .glassMeter{bottom:2px;left:4px;right:4px;height:1.5px}
+@media(max-width:800px){
+  body:not(.embedded) #app:not(.clean) #art:not(.editing) .drawing{height:calc(72vw + 144px);padding-top:91px}
+  #detail .actorHead h2{display:flex}
+}
+#art .drawing .camera #camZoom{display:block;font:11px/1 Mono;min-width:0;width:100%;padding:3px 0;text-align:center}
+#art .camera #cameraViews{position:absolute;bottom:0;left:calc(100% + 8px);width:min(252px,56vw);background:var(--paper);border:1px solid var(--rim);border-radius:9px;padding:12px;box-shadow:0 6px 20px #19191918;max-height:94cqh;overflow:auto}
+#art .camera #cameraViews button{height:26px;padding:3px;font:13px Bold;background:var(--fog);border-radius:4px}
+#art .camera #cameraViews .row button{background:none;font-size:18px}
+#cameraViews dl{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;margin:9px 0;font:12px Sans}
+#cameraViews dd{margin:0}
+#cameraViews dt{font:12px Mono}
+#cameraViews p{font:13px/1.3 Sans;color:var(--sub);margin:9px 0}
+#cameraViews .angles{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;padding-top:7px}
+#cameraViews .angles button{width:100%}
+#art .camera #cameraViews [data-save]{background:none;font:12px Sans}
+#art.orbiting .drawing #factory{cursor:grabbing}
+#art.orbiting .drawing:after{content:'';position:absolute;top:50%;left:calc(50% + (var(--camLeft,0px) - var(--shot,0px))/2);pointer-events:none;transform:translate(-50%,-50%);width:14px;height:14px;background:linear-gradient(var(--accent),var(--accent)) center/1px 100% no-repeat,linear-gradient(var(--accent),var(--accent)) center/100% 1px no-repeat}
+@media(max-width:800px){
+  #art .drawing .camera #camZoom{display:none}
+  #art .camera #cameraViews{left:0;bottom:100%}
+}
+/* Only an explicit camera command sets the framing. Inspecting and resizing are independent. */
+@media(min-width:801px){
+  #app #art[data-mode=floor]{--camLeft:42px;--shot:0px}
+  body:not(.embedded) #app #art.composed[data-mode=floor]{--shot:clamp(314px,30vw,449px)}
+  #app #main #art[data-mode=floor]:not(.editing) .drawing #factory{
+    margin-left:var(--camLeft);width:calc(100% - var(--camLeft) - var(--shot));overflow:visible
+  }
+  body:not(.embedded) #app:not(.clean) #main:has(#art[data-mode=floor]){
+    display:block;position:relative;min-width:0;overflow:clip
+  }
+  body:not(.embedded) #app:not(.clean) #main #art[data-mode=floor]{height:100%;padding-right:0}
+  body:not(.embedded) #app #main #art[data-mode=floor]+#detail{
+    position:absolute;display:block;top:10px;bottom:53px;right:calc(9px + var(--dockShift,0px));
+    width:var(--paneWidth);max-height:745px;z-index:4;overflow:auto;padding:14px 17px;
+    border-radius:14px;border:1px solid #ffffffc9;box-shadow:0 7px 24px #19191914,0 0 0 1px #19191923,inset 0 1px #fff;
+    background:linear-gradient(148deg,#fffef8ea,#f5f2e9d6 52%,#f5f2e9e6);
+    backdrop-filter:blur(15px) saturate(1.12);-webkit-backdrop-filter:blur(15px) saturate(1.12)
+  }
+  body:not(.embedded) #app.clean #main #art[data-mode=floor]+#detail{top:12%;bottom:8%;height:auto;max-height:80%;width:var(--paneWidth);right:calc(var(--gutter) + var(--dockShift,0px))}
+  body:not(.embedded) #app #main #art[data-mode=floor]+#detail[hidden]{display:none!important}
+  body:not(.embedded,.placing) #app #main:not(.wide):has(#art[data-mode=floor]) #paneGrip{
+    display:grid;place-items:center;position:absolute;left:auto;grid-column:auto;
+    right:calc(2px + var(--paneWidth) + var(--dockShift,0px));top:28%;bottom:30%;z-index:5;cursor:col-resize
+  }
+  .sizingPane,.movingPane{cursor:grabbing;user-select:none}
+  .actorHead,.taskRoute{cursor:grab;touch-action:none}
+  body:not(.embedded) #app.clean #main #paneGrip{display:none!important}
+  #app #main #art.composed:not(.editing) .plate-top{width:min(calc((100% - var(--shot))*.42),435px)}
+  @container(max-aspect-ratio: 8/5){
+    #app #main #art.composed:not(.editing) .plate-top{width:min(calc(100% - var(--shot) - 20px),480px)}
+  }
+}
+#detail .sheet .actorHead:first-child{padding-bottom:8px;margin:0;border:none}
+#detail .sheet .actorHead h2{display:flex;align-items:center;gap:9px;font:26px/1.1 Head}
+#detail .sheet .actorHead .agentFace{width:39px;height:39px;color:var(--accent);flex:none;overflow:visible}
+#detail .sheet .actorHead .dismissSheet{font-size:20px}
+#detail .sheet #evidence:not([open])>summary{top:4px;right:30px;padding:0 5px;min-height:30px}
+#detail .sheet #evidence[open]>summary .eventBack{display:block}
+#detail .sheet #evidence .eventCount{display:grid;align-items:center}
+#detail .sheet .paperBody{padding:5px 0 0}
+#detail .sheet .paperBody h3,#detail #packagePreview h3{font-size:clamp(19px,1.45vw,23px);text-wrap:pretty}
+#detail .sheet .paperBody .wip .workName{font-size:13px;min-width:0}
+#detail .wip .phaseLine{font:12px Sans;margin:0}
+#detail .wip.receiving .phaseLine span+span{visibility:hidden}
+#detail .wip.receiving .until{display:none}
+#detail .taskRoute strong{text-transform:uppercase;color:var(--ink);background:var(--accent);font:13px Mono;display:inline-block;padding:3px 6px}
+#detail #packetTravel:not([hidden]){display:flex;gap:.4em;color:var(--sub);font:12px Sans;margin-top:5px}
+#detail #packetTravel time{font:12px Mono}
+#detail .packetAim{font:14px/1.4 Sans;color:var(--sub);margin:6px 0 12px}
+#detail .taskRoute button[data-seat]{text-align:left;font:14px Bold}
+#detail .taskRoute{gap:6px}
+#detail #activity>div:first-child{padding-bottom:5px}
+#detail:has(.actorHead) #activity{margin-top:7px}
+#detail #activity .feedStream{scroll-padding-bottom:5px}
+@media(min-width:801px) and (max-height:805px){
+  body:not(.embedded) #app #main #art[data-mode=floor]+#detail{padding:9px 12px;top:6px;bottom:48px}
+  #detail .sheet .actorHead:first-child{padding-bottom:0}
+  #detail .sheet .actorHead .agentFace{width:32px;height:32px}
+  #detail .sheet .actorHead h2{font-size:24px}
+  #detail .sheet .ledgerRow,#detail .sheet .ledgerRow.wip{padding-block:3px;min-height:29px}
+  #detail .sheet .ledgerLine{gap:5px}
+  #detail .sheet .paperBody .fact{padding-block:5px}
+  #detail .sheet .paperBody h3{font-size:18px}
+  #detail .sheet .paperBody>p{font-size:13px}
+  #detail .sheet .paperBody>p.rolePurpose{margin-bottom:5px}
+  #packagePreview[hidden]+#stationSheet #activity:not([hidden]){min-height:99px}
+}
+@media(prefers-reduced-motion:no-preference){
+  #art[data-mode=floor]+#detail:not([hidden]){animation:floatIn .24s cubic-bezier(.22,.7,.3,1)}
+  @keyframes floatIn{from{opacity:0;translate:0 9px}to{opacity:1;translate:none}}
+  #flightDeck .pointed .flightType:before{animation:indicatorPulse 1s ease-in-out infinite alternate}
+  @keyframes indicatorPulse{to{scale:1.35;box-shadow:0 0 0 2px #fe4c0630}}
 }
