@@ -52,16 +52,77 @@ function reviewSource(e,inline=false){
     ${entry?inline?`<details><summary class="traceBar">${actor(entry)} · Ledger excerpt ${entry.h}</summary><div class="paperdoc">${excerpt(entry.book.entry)}</div></details>`:sourceLink(entry,actor(entry)+' · Ledger excerpt '+entry.h):''}
   </section>`;
 }
-// Only show full line numbers where the archived hunk agrees with Git's numstat.
-function recordedPatch(e,file){
-  const [plus,minus,path]=file,hunks=traceHunks[e.full]?.[path];
-  if(!hunks)return;
-  let added=0,removed=0;
-  for(const [,,lines] of hunks)for(const l of lines){
-    if(l[0]==='+')added++;
-    if(l[0]==='-')removed++;
+// The portable page holds the reviewed hunks. For hosted builds the publisher
+// can replace each array with the SHA-256 of its UTF-8 JSON response.
+const patchRequests=new Map();
+function fetchPatch(id){
+  if(!hosted||!/^[0-9a-f]{64}$/.test(id))throw Error('Invalid diff reference');
+  if(!patchRequests.has(id)){
+    const bytes=id.match(/../g).map(hex=>parseInt(hex,16));
+    const request=fetch('/diff/'+id+'.json',{
+      integrity:'sha256-'+btoa(String.fromCharCode(...bytes)),
+      credentials:'omit',signal:AbortSignal.timeout(15000)
+    }).then(response=>{
+      if(!response.ok)throw Error('Diff unavailable');
+      return response.json();
+    }).catch(error=>{
+      patchRequests.delete(id);
+      throw error;
+    });
+    patchRequests.set(id,request);
   }
-  return added===+plus&&removed===+minus?hunks:null;
+  return patchRequests.get(id);
+}
+// Preserve the file identity and Git counts from the replay, even on a cache hit.
+function recordedPatch(e,file,hunks=traceHunks[e.full]?.[file[2]]){
+  if(!Array.isArray(hunks)||!hunks.length)return null;
+  let added=0,removed=0;
+  for(const h of hunks){
+    if(!Array.isArray(h)||h.length!==3)return null;
+    const [old,next,lines]=h;
+    if(!Number.isSafeInteger(old)||old<0||!Number.isSafeInteger(next)||next<0||!Array.isArray(lines))return null;
+    for(const line of lines){
+      if(typeof line!=='string'||!['+','-',' '].includes(line[0]))return null;
+      if(line[0]==='+')added++;
+      if(line[0]==='-')removed++;
+    }
+  }
+  return added===+file[0]&&removed===+file[1]?hunks:null;
+}
+async function fillPatch(target,e,file,compact=false){
+  const source=traceHunks[e.full]?.[file[2]];
+  const remote=typeof source==='string';
+  if(remote){
+    target.setAttribute('aria-busy','true');
+    target.innerHTML='<p role="status">Loading diff…</p>';
+  }
+  try{
+    const value=remote?await fetchPatch(source):source;
+    if(!target.isConnected)return;
+    const hunks=recordedPatch(e,file,value);
+    if(!hunks){
+      if(remote)patchRequests.delete(source);
+      throw Error('Unexpected diff');
+    }
+    const masked=hunks.some(([,,lines])=>lines.some(l=>l.includes('[redacted')));
+    if(masked)target.closest('#traceReader')?.querySelector('.patchHead small')?.append(' · Local diagnostic redacted');
+    target.innerHTML=patchRows(hunks,compact);
+  }catch{
+    if(!target.isConnected)return;
+    target.innerHTML='<p role="alert">Could not load this diff.</p>';
+    if(remote){
+      const retry=document.createElement('button');
+      retry.className='hollow';
+      retry.textContent='Retry';
+      retry.onclick=()=>{
+        target.focus({preventScroll:true});
+        fillPatch(target,e,file,compact);
+      };
+      target.append(retry);
+    }
+  }finally{
+    target.removeAttribute('aria-busy');
+  }
 }
 function patchRows(hunks,compact=false){
   return hunks.map(([old,next,lines])=>{
@@ -80,10 +141,13 @@ function traceFile(e,file,i){
   if(a==='-')return `<div class="tracePath">${name}<code>${from?'Copy · S'+from:traceBinary[e.full]||''} · Binary</code></div>`;
   const count=from?`Copy · S${from}`:`+${a} −${d}`;
   const label=name+`<code>${count}</code>`;
-  const hunks=recordedPatch(e,file);
-  if(!hunks)return `<div class="tracePath">${label}</div><small>Diff unavailable</small>`;
-  if(!from&&path.endsWith('/config.py')&&Number(a)+Number(d)<=6)
-    return `<details class="traceSmall" open><summary class="tracePath">${label}</summary>${patchRows(hunks,true)}</details>`;
+  const source=traceHunks[e.full]?.[path];
+  if(!source)return `<div class="tracePath">${label}</div><small>Diff unavailable</small>`;
+  if(!from&&path.endsWith('/config.py')&&Number(a)+Number(d)<=6){
+    const hunks=recordedPatch(e,file);
+    const body=hunks?patchRows(hunks,true):'<div data-lines tabindex="-1"></div>';
+    return `<details class="traceSmall" ${hunks?'open':`data-small-patch="${e.i}.${i}"`}><summary class="tracePath">${label}</summary>${body}</details>`;
+  }
   return `<button class="tracePath" data-patch="${e.i}.${i}" aria-expanded="false">${label}<span>↗</span></button>`;
 }
 function traceFiles(e){
@@ -108,16 +172,14 @@ function openPatch(button){
   const [index,n]=button.dataset.patch.split('.').map(Number),e=log[index];
   const version=button.closest('.traceVersion');
   if(!known(e)||e.s!==cycle().s||seat>=0&&e.r!==seat&&!version)return;
-  const file=e.files[n],hunks=recordedPatch(e,file);
-  if(!hunks)return;
+  const file=e.files[n];
   const existing=$('traceReader'),same=button.getAttribute('aria-expanded')==='true';
   if(existing)closePatch();
   if(same)return;
   const [a,d,path]=file,from=traceCopies[e.full];
   const description=from?`Copied from stage ${from} · ${a} lines`:`+${a} −${d}`;
   const back=version?'build':seat<0?'replay':actor(e);
-  const notice=path.endsWith('test.py')||path.endsWith('test_policy_interface.py')?'Test literals masked':
-    hunks.some(([,,ls])=>ls.some(l=>l.includes('[redacted')))?'Local diagnostic redacted':'';
+  const notice=path.endsWith('test.py')||path.endsWith('test_policy_interface.py')?'Test literals masked':'';
   button.setAttribute('aria-expanded','true');
   const box=document.createElement('section');
   box.id='traceReader';
@@ -126,10 +188,12 @@ function openPatch(button){
     <div class="row"><button class="link" data-close-patch>← Back to ${back}</button><code>${actor(e)} · ${e.h} · ${e.t} UTC</code></div>
     <div class="row"><b>${esc(path)}</b><code>${description}</code></div>
     <small>Old　New　 − Removed　 + Added${notice?' · '+notice:''}</small></div>
-    <div class="patchScroll" tabindex="0" role="region" aria-label="Changed lines">${patchRows(hunks)}</div>`;
+    <div class="patchScroll" tabindex="0" role="region" aria-label="Changed lines"></div>`;
   $('detail').arrival?.cancel();
   $('detail').append(box);
-  box.querySelector('.patchScroll').focus({preventScroll:true});
+  const scroll=box.querySelector('.patchScroll');
+  scroll.focus({preventScroll:true});
+  fillPatch(scroll,e,file);
 }
 function closePatch(){
   $('traceReader')?.remove();
@@ -228,6 +292,16 @@ function showTraceVersion(button){
   };
   back.focus({preventScroll:true});
 }
+// Small policy switches keep the inline view. Opening the commit alone
+// must not load a patch, including when the replay is mirrored in Compare.
+$('detail').addEventListener('toggle',ev=>{
+  const el=ev.target;
+  if(!el.open||!el.matches('.traceSmall[data-small-patch]')||!el.isConnected)return;
+  const slot=el.querySelector('[data-lines]');
+  if(slot.childElementCount)return;
+  const [i,n]=el.dataset.smallPatch.split('.').map(Number),e=log[i];
+  fillPatch(slot,e,e.files[n],true);
+},true);
 // The reader belongs to the current station DOM. A seek to a new event
 // replaces it with the rest of the inspector, without changing camera state.
 $('detail').addEventListener('click',ev=>{
@@ -304,16 +378,16 @@ actions.ledger=()=>{
 // Test literals and a local diagnostic are masked before packaging. No binary contents.
 const traceCopies={"3fff21e47fb6b06e65ac127e6ffc389711d3ab44":1,"d9af9f165057000e706f2a4056c774e1410c4d1f":2,"b21aceedf0abb3a826d372f549a39918f39e60da":3};
 const traceBinary={"3978722ca3963cac13e593f54e5d4c7001074b10":"Added","3fff21e47fb6b06e65ac127e6ffc389711d3ab44":"Added","93e98d4bdedf1bee4c4467637d6e3ecdc0469c5c":"Removed"};
-const traceHunks={
+const traceHunks=/*TRACE_HUNKS_BEGIN*/{
 "d084329855983d084dc161bbd9151bc757093223":{
   "factory/ledger-1.md":[
     [0,1,[
       "+# Stage ledger","+","+## Stage","+1","+","+## Stage started: 2026-12-21T02:05:30Z","+","+## Objective: yes","+","+## Requirements",
       "+- [ ] R1: deliver HTTP service, Dockerfile, RUN.md; healthy within 60 s; 50 concurrent requests; state survives restart; resource limits (§2) — Builder — pending","+- [ ] R2: days, versions, ranges, names; stale_time 409 and check order (§3-§4) — Builder — pending","+- [ ] R3: bearer auth 401/403, team isolation 404 not_found, POST /tokens rotation (§5) — Builder — pending","+- [ ] R4: POST /releases, POST /advisories, POST /advisories/{id}/exploited, GET /advisories/{id} (§6-§7) — Builder — pending","+- [ ] R5: POST /deployments/{id}/scans, GET /deployments/{id}, POST /deployments/{id}/changes (§8) — Builder — pending","+- [ ] R6: exposures lifecycle, fix_by, overdue, exploited, GET /exposures filters and pagination (§9) — Builder — pending","+- [ ] R7: plans follow rules 3 and 4, one plan per day, no state mutation (§10, §1) — Builder/Optimizer — pending","+- [ ] R8: GET /summary weights and risk (§11) — Builder — pending","+- [ ] R9: Idempotency-Key retries and reuse, refusals replayed, across restart (§12) — Builder — pending","+- [ ] R10: GET /_test/export and POST /_test/import restore full state (§13) — Builder — pending",
       "+- [ ] R11: policy beats the starting policy §14 on held quarters — Optimizer — pending","+- [ ] R12: Verifier ACCEPT on a BUILD sha — Verifier — pending","+- [ ] R13: Evaluator PASS on objective, latency and consistency gates — Evaluator — pending","+","+## Decisions","+- Opened stage 1; posted ASSIGN parts 1/4..4/4 (rendered TASK.md + stage-1 spec) to Builder, Optimizer, Verifier, Evaluator with `Objective: yes` — dispatch arrived, no ledger existed.","+","+## Current sha","+none","+",
-      "+## Expected next record","+CONTRACT from all four","+","+## Fix rounds used","+0","+","+## Outcome","+open",
-    ]],
-  ],
+      "+## Expected next record","+CONTRACT from all four","+","+## Fix rounds used","+0","+","+## Outcome","+open"
+    ]]
+  ]
 },
 "2c642d71c115bd84546289cdf764c5ad1a31fdcd":{
   "stage-1/INTERFACE.md":[
@@ -326,38 +400,38 @@ const traceHunks={
       "+- `advisories`: sorted by `advisory_id`, all published advisories.","+- `open_exposures`: all open exposures on `highest_day` (which equals `day` for a valid new","+  plan), sorted by `deployment_id` then `advisory_id`.","+- Every field the service knows about the state needed to evaluate rules 3 and 4 is present.","+  If Optimizer needs any additional derived field that the service can know, ask in CONTRACT","+  and Builder will add it.","+","+## Returns","+","+A JSON-serialisable list of upgrades, each a dict:",
       "+","+```json","+[{\"deployment_id\": \"d1\", \"package\": \"libz\", \"version\": \"1.2.0\"}]","+```","+","+Rules the service validates on the return (spec §1 rules 3 and 4, §10):","+- length <= `slots`; at most one entry per `(deployment_id, package)`;","+- deployment exists, its `windows` include `day mod 7`, it runs `package`;","+- `version` is a released version of `package`, strictly newer than the installed one;","+- when fewer than `slots` entries are returned, no further legal upgrade that would close",
       "+  an open exposure may exist.","+","+## Fallback","+","+The starting policy of spec §14 (`stage-1/app/reference_policy.py`). It is used when:","+- `POLICY_SWITCH == \"reference\"`;","+- the module raises any exception, exceeds the wait limit (500 ms), or returns anything that","+  fails the rules above (the whole result is discarded and the reference plan is computed).","+","+## Switch",
-      "+","+`POLICY_SWITCH` in `stage-1/app/config.py`; values `\"reference\"` or `\"optimized\"`.","+Builder flips it to `\"optimized\"` only in a commit that takes a HANDOFF module unchanged.","+","+## Files","+","+- Builder: `stage-1/Dockerfile`, `stage-1/RUN.md`, `stage-1/serve.py`, `stage-1/app/**`,","+  `stage-1/selftest.py`","+- Optimizer: `stage-1/policy.py`, `stage-1/test_policy_interface.py`",
-    ]],
-  ],
+      "+","+`POLICY_SWITCH` in `stage-1/app/config.py`; values `\"reference\"` or `\"optimized\"`.","+Builder flips it to `\"optimized\"` only in a commit that takes a HANDOFF module unchanged.","+","+## Files","+","+- Builder: `stage-1/Dockerfile`, `stage-1/RUN.md`, `stage-1/serve.py`, `stage-1/app/**`,","+  `stage-1/selftest.py`","+- Optimizer: `stage-1/policy.py`, `stage-1/test_policy_interface.py`"
+    ]]
+  ]
 },
 "3978722ca3963cac13e593f54e5d4c7001074b10":{
   "stage-1/Dockerfile":[
     [0,1,[
-      "+FROM python:3.12-slim","+","+WORKDIR /app","+COPY . /app","+","+ENV PORT=8000","+ENV DATA_DIR=/app/data","+EXPOSE 8000","+","+CMD [\"python3\", \"serve.py\"]",
-    ]],
+      "+FROM python:3.12-slim","+","+WORKDIR /app","+COPY . /app","+","+ENV PORT=8000","+ENV DATA_DIR=/app/data","+EXPOSE 8000","+","+CMD [\"python3\", \"serve.py\"]"
+    ]]
   ],
   "stage-1/RUN.md":[
     [0,1,[
       "+# Exposure stage 1 — build and run","+","+Build the image:","+","+```sh","+docker build -t exposure-stage1 stage-1","+```","+","+Start the service (the service listens on `$PORT`, default 8000; state is stored under","+`$DATA_DIR`, default `/app/data`, inside the container filesystem so it survives restarts",
       "+of the same container):","+","+```sh","+docker run --rm -p 8000:8000 -e PORT=8000 exposure-stage1","+```","+","+Health check:","+","+```sh","+curl -s http://127.0.0.1:8000/health",
-      "+```","+","+Without Docker (Python 3.12 standard library only):","+","+```sh","+PORT=8000 DATA_DIR=./data python3 stage-1/serve.py","+```","+","+Policy switch: `stage-1/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`.",
-    ]],
+      "+```","+","+Without Docker (Python 3.12 standard library only):","+","+```sh","+PORT=8000 DATA_DIR=./data python3 stage-1/serve.py","+```","+","+Policy switch: `stage-1/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`."
+    ]]
   ],
   "stage-1/app/__init__.py":[
     [0,1,[
-      "+\"\"\"Exposure stage 1 service package.\"\"\"",
-    ]],
+      "+\"\"\"Exposure stage 1 service package.\"\"\""
+    ]]
   ],
   "stage-1/app/config.py":[
     [0,1,[
-      "+\"\"\"Configuration switch between the reference policy and the optimized policy module.","+","+POLICY_SWITCH is a constant in code.  \"reference\" uses the starting policy of spec §14","+implemented in the service; \"optimized\" calls stage-1/policy.py::build_plan and falls back","+to the reference policy if the module fails, is slow or returns an illegal plan.","+\"\"\"","+","+POLICY_SWITCH = \"reference\"",
-    ]],
+      "+\"\"\"Configuration switch between the reference policy and the optimized policy module.","+","+POLICY_SWITCH is a constant in code.  \"reference\" uses the starting policy of spec §14","+implemented in the service; \"optimized\" calls stage-1/policy.py::build_plan and falls back","+to the reference policy if the module fails, is slow or returns an illegal plan.","+\"\"\"","+","+POLICY_SWITCH = \"reference\""
+    ]]
   ],
   "stage-1/app/errors.py":[
     [0,1,[
       "+\"\"\"API errors.\"\"\"","+","+","+class ApiError(Exception):","+    def __init__(self, status, code, message):","+        super().__init__(message)","+        self.status = status","+        self.code = code","+        self.message = message","+",
-      "+    def body(self):","+        return {\"error\": {\"code\": self.code, \"message\": self.message}}","+","+","+def validation_failed(message=\"validation failed\"):","+    return ApiError(422, \"validation_failed\", message)",
-    ]],
+      "+    def body(self):","+        return {\"error\": {\"code\": self.code, \"message\": self.message}}","+","+","+def validation_failed(message=\"validation failed\"):","+    return ApiError(422, \"validation_failed\", message)"
+    ]]
   ],
   "stage-1/app/persistence.py":[
     [0,1,[
@@ -372,8 +446,8 @@ const traceHunks={
       "+        return self.seq","+","+    def wal_size(self):","+        try:","+            return os.fstat(self.wal_fd).st_size","+        except OSError:","+            return 0","+","+    def save_snapshot(self, state_dict, seq=None):","+        \"\"\"Atomically replace the snapshot and truncate the WAL.\"\"\"",
       "+        if seq is None:","+            seq = self.seq + 1","+        self.seq = seq","+        doc = {\"seq\": seq, \"state\": state_dict}","+        data = json.dumps(doc, separators=(\",\", \":\"), ensure_ascii=False).encode(\"utf-8\")","+        tmp = self.state_path + \".tmp\"","+        with open(tmp, \"wb\") as handle:","+            handle.write(data)","+            handle.flush()","+            os.fsync(handle.fileno())",
       "+        os.replace(tmp, self.state_path)","+        try:","+            dir_fd = os.open(self.data_dir, os.O_RDONLY)","+            try:","+                os.fsync(dir_fd)","+            finally:","+                os.close(dir_fd)","+        except OSError:","+            pass","+        try:",
-      "+            os.close(self.wal_fd)","+        except OSError:","+            pass","+        self._open_wal(truncate=True)","+        try:","+            os.fsync(self.wal_fd)","+        except OSError:","+            pass",
-    ]],
+      "+            os.close(self.wal_fd)","+        except OSError:","+            pass","+        self._open_wal(truncate=True)","+        try:","+            os.fsync(self.wal_fd)","+        except OSError:","+            pass"
+    ]]
   ],
   "stage-1/app/policy_runner.py":[
     [0,1,[
@@ -402,8 +476,8 @@ const traceHunks={
       "+        try:","+            if not os.path.exists(POLICY_PATH):","+                self._load_error = \"policy module not found\"","+                return","+            spec = importlib.util.spec_from_file_location(\"exposure_policy\", POLICY_PATH)","+            module = importlib.util.module_from_spec(spec)","+            sys.modules[\"exposure_policy\"] = module","+            spec.loader.exec_module(module)","+            if not callable(getattr(module, \"build_plan\", None)):","+                self._load_error = \"policy module has no build_plan\"",
       "+                return","+            self._module = module","+        except Exception as exc:  # noqa: BLE001","+            self._load_error = str(exc)","+","+    def call(self, snapshot):","+        \"\"\"Call the module with a bounded wait.  Returns its result or raises.\"\"\"","+        self._load()","+        if self._module is None:","+            raise RuntimeError(self._load_error or \"policy module unavailable\")",
       "+        holder = {}","+","+        def run():","+            try:","+                holder[\"value\"] = self._module.build_plan(copy.deepcopy(snapshot))","+            except BaseException as exc:  # noqa: BLE001","+                holder[\"error\"] = exc","+","+        started = time.monotonic()","+        thread = threading.Thread(target=run, name=\"policy-call\", daemon=True)",
-      "+        thread.start()","+        thread.join(POLICY_WAIT_SECONDS)","+        if thread.is_alive():","+            raise TimeoutError(\"policy module exceeded the wait limit\")","+        if \"error\" in holder:","+            raise RuntimeError(str(holder[\"error\"]))","+        if time.monotonic() - started > POLICY_WAIT_SECONDS:","+            raise TimeoutError(\"policy module exceeded the wait limit\")","+        return holder.get(\"value\")",
-    ]],
+      "+        thread.start()","+        thread.join(POLICY_WAIT_SECONDS)","+        if thread.is_alive():","+            raise TimeoutError(\"policy module exceeded the wait limit\")","+        if \"error\" in holder:","+            raise RuntimeError(str(holder[\"error\"]))","+        if time.monotonic() - started > POLICY_WAIT_SECONDS:","+            raise TimeoutError(\"policy module exceeded the wait limit\")","+        return holder.get(\"value\")"
+    ]]
   ],
   "stage-1/app/server.py":[
     [0,1,[
@@ -415,8 +489,8 @@ const traceHunks={
       "+            if length < 0:","+                length = 0","+            raw_body = self.rfile.read(length) if length > 0 else b\"\"","+            service = self.server.service","+            status, body = service.handle(method, path, query, self.headers, raw_body)","+            self._send(status, body)","+        except Exception:","+            try:","+                self._send(500, {\"error\": {\"code\": \"internal_error\",","+                                           \"message\": \"internal error\"}})",
       "+            except Exception:","+                pass","+","+    def _send(self, status, body):","+        if status == 204 or body is None:","+            self.send_response(status)","+            self.send_header(\"Content-Length\", \"0\")","+            self.end_headers()","+            return","+        data = json.dumps(body, separators=(\",\", \":\"), ensure_ascii=False).encode(\"utf-8\")",
       "+        self.send_response(status)","+        self.send_header(\"Content-Type\", \"application/json\")","+        self.send_header(\"Content-Length\", str(len(data)))","+        self.end_headers()","+        self.wfile.write(data)","+","+","+def main():","+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))","+    port = int(os.environ.get(\"PORT\", \"8000\"))",
-      "+    data_dir = os.environ.get(\"DATA_DIR\") or os.path.join(root, \"data\")","+    service = Service(data_dir)","+    server = ExposureHTTPServer((\"0.0.0.0\", port), ExposureHandler)","+    server.service = service","+    try:","+        server.serve_forever(poll_interval=0.2)","+    except KeyboardInterrupt:","+        pass","+    finally:","+        server.server_close()",
-    ]],
+      "+    data_dir = os.environ.get(\"DATA_DIR\") or os.path.join(root, \"data\")","+    service = Service(data_dir)","+    server = ExposureHTTPServer((\"0.0.0.0\", port), ExposureHandler)","+    server.service = service","+    try:","+        server.serve_forever(poll_interval=0.2)","+    except KeyboardInterrupt:","+        pass","+    finally:","+        server.server_close()"
+    ]]
   ],
   "stage-1/app/state.py":[
     [0,1,[
@@ -561,8 +635,8 @@ const traceHunks={
       "+            idem = None","+            if route in IDEMPOTENT_ROUTES:","+                idem = {","+                    \"caller\": caller_id,","+                    \"key\": key,","+                    \"path\": path,","+                    \"body_canon\": canon,","+                    \"status\": status,","+                    \"body\": copy.deepcopy(response),","+                }",
       "+                self._apply_idem(idem)","+            if op is not None or idem is not None:","+                self.store.append({\"op\": op, \"idem\": idem})","+                if self.store.wal_size() > Store.COMPACT_BYTES:","+                    self.store.save_snapshot(self.export_state_dict())","+            return status, response","+        except ApiError as exc:","+            return exc.status, exc.body()","+        except Exception:","+            return 500, {\"error\": {\"code\": \"internal_error\", \"message\": \"internal error\"}}",
       "+","+    def _authenticate(self, headers):","+        auth = headers.get(\"Authorization\")","+        if type(auth) is not str:","+            raise ApiError(401, \"unauthenticated\", \"missing token\")","+        parts = auth.split(\" \", 1)","+        if len(parts) != 2 or parts[0].lower() != \"bearer\" or not parts[1]:","+            raise ApiError(401, \"unauthenticated\", \"missing token\")","+        caller = self.token_to_caller.get(parts[1])","+        if caller is None:",
-      "+            raise ApiError(401, \"unauthenticated\", \"unknown token\")","+        return caller",
-    ]],
+      "+            raise ApiError(401, \"unauthenticated\", \"unknown token\")","+        return caller"
+    ]]
   ],
   "stage-1/app/versions.py":[
     [0,1,[
@@ -570,8 +644,8 @@ const traceHunks={
       "+        return None","+    match = _VERSION_RE.fullmatch(text)","+    if match is None:","+        return None","+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))","+","+","+def parse_ranges(ranges):","+    \"\"\"Convert raw ranges into (introduced_tuple|None, fixed_tuple|None) pairs.\"\"\"","+    out = []",
       "+    for item in ranges:","+        intro = item[\"introduced\"]","+        fixed = item[\"fixed\"]","+        out.append((parse_version(intro) if intro is not None else None,","+                    parse_version(fixed) if fixed is not None else None))","+    return out","+","+","+def in_range(version_tuple, parsed_range):","+    intro, fixed = parsed_range",
       "+    if intro is not None and version_tuple < intro:","+        return False","+    if fixed is not None and version_tuple >= fixed:","+        return False","+    return True","+","+","+def in_ranges(version_tuple, parsed_ranges):","+    for parsed in parsed_ranges:","+        if in_range(version_tuple, parsed):",
-      "+            return True","+    return False",
-    ]],
+      "+            return True","+    return False"
+    ]]
   ],
   "stage-1/selftest.py":[
     [0,1,[
@@ -609,49 +683,49 @@ const traceHunks={
       "+        c = h.client","+        check(c.get(‹masked›, ‹masked›)[‹masked›][‹masked›] == ‹masked›, ‹masked›)","+        st5, b5 = c.post(‹masked›, ‹masked›,","+                         {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›}, key)","+        check(st5 == ‹masked› and b5 == b1, ‹masked›)","+        export_after = c.get(‹masked›)[‹masked›]","+        check(export_before[‹masked›] == export_after[‹masked›], ‹masked›)","+","+        # import invalid and tampered","+        check(c.request(‹masked›, ‹masked›, body={‹masked›: ‹masked›})[‹masked›] == ‹masked›,",
       "+              ‹masked›)","+        bad = json.loads(json.dumps(export_after))","+        bad[‹masked›][‹masked›] = ‹masked›","+        check(c.request(‹masked›, ‹masked›, body=bad)[‹masked›] == ‹masked›, ‹masked›)","+        # valid import into fresh harness restores","+        h2 = Harness()","+        try:","+            st, _ = h2.client.request(‹masked›, ‹masked›, body=export_after)","+            check(st == ‹masked›, ‹masked›)","+            check(h2.client.get(‹masked›, ‹masked›)[‹masked›] ==",
       "+                  c.get(‹masked›, ‹masked›)[‹masked›], ‹masked›)","+            check(h2.client.get(‹masked›)[‹masked›][‹masked›] ==","+                  export_after[‹masked›], ‹masked›)","+        finally:","+            h2.close()","+","+        # reset invalid changes nothing","+        st, _ = c.request(‹masked›, ‹masked›, body={‹masked›: []})","+        check(st == ‹masked›, ‹masked›)","+        check(c.get(‹masked›, ‹masked›)[‹masked›][‹masked›] == ‹masked›, ‹masked›)",
-      "+","+        print(‹masked›)","+    finally:","+        h.close()","+","+","+if __name__ == ‹masked›:","+    run()",
-    ]],
+      "+","+        print(‹masked›)","+    finally:","+        h.close()","+","+","+if __name__ == ‹masked›:","+    run()"
+    ]]
   ],
   "stage-1/serve.py":[
     [0,1,[
       "+#!/usr/bin/env python3","+\"\"\"Start the Exposure stage 1 service.\"\"\"","+","+import os","+import sys","+","+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))","+","+from app.server import main  # noqa: E402","+",
-      "+if __name__ == \"__main__\":","+    main()",
-    ]],
-  ],
+      "+if __name__ == \"__main__\":","+    main()"
+    ]]
+  ]
 },
 "7081b0440d1e855e002461d7683956f723066fcd":{
   "factory/ledger-1.md":[
     [26,26,[
       " - Opened stage 1; posted ASSIGN parts 1/4..4/4 (rendered TASK.md + stage-1 spec) to Builder, Optimizer, Verifier, Evaluator with `Objective: yes` — dispatch arrived, no ledger existed.","+- Received CONTRACTs: Evaluator 02:06:40Z, Builder 02:06:56Z, Optimizer 02:08:41Z, Verifier 02:16:01Z (all UTC). Optimization box opens from Optimizer's CONTRACT: 75 min ends 03:23:41Z, +10 min handoff grace 03:33:41Z. — verdicts awaited on the first BUILD.","+- BUILD 3978722ca3963cac13e593f54e5d4c7001074b10 posted by Builder 02:17:48Z; running Verifier and Evaluator verdicts. — `next` = WAIT_VERDICTS."," "," ## Current sha","-none","+3978722ca3963cac13e593f54e5d4c7001074b10"," "," ## Expected next record","-CONTRACT from all four",
-      "+ACCEPT or REJECT from Verifier; PASS or FAIL from Evaluator"," ",
-    ]],
-  ],
+      "+ACCEPT or REJECT from Verifier; PASS or FAIL from Evaluator"," "
+    ]]
+  ]
 },
 "f8c30c4359423fd188e57a8609693e9c0c5f24fc":{
   "stage-1/INTERFACE.md":[
     [10,10,[
-      " # stage-1/policy.py","-def build_plan(snapshot: dict) -> list[dict]: ...","+def plan_upgrades(snapshot: dict) -> list[dict]: ...","+# `build_plan(snapshot)` is also accepted."," ```",
+      " # stage-1/policy.py","-def build_plan(snapshot: dict) -> list[dict]: ...","+def plan_upgrades(snapshot: dict) -> list[dict]: ...","+# `build_plan(snapshot)` is also accepted."," ```"
     ]],
     [17,18,[
-      " ","-## Input snapshot (deep copy, JSON-serialisable)","+## Input snapshot (fresh copy, JSON-serialisable)"," ",
+      " ","-## Input snapshot (deep copy, JSON-serialisable)","+## Input snapshot (fresh copy, JSON-serialisable)"," "
     ]],
     [23,24,[
-      "   \"slots\": 12,","+  \"last_day\": 7,","   \"highest_day\": 7,","   \"budget_ms\": 400,","+  \"teams\": [\"t1\"],","   \"deployments\": [",
+      "   \"slots\": 12,","+  \"last_day\": 7,","   \"highest_day\": 7,","   \"budget_ms\": 400,","+  \"teams\": [\"t1\"],","   \"deployments\": ["
     ]],
     [31,34,[
-      "   ],","-  \"releases\": {\"libz\": [\"1.0.0\", \"1.2.0\"]},","+  \"releases\": [{\"package\": \"libz\", \"version\": \"1.0.0\", \"day\": 0}],","+  \"releases_by_package\": {\"libz\": [{\"version\": \"1.0.0\", \"day\": 0}]},","   \"advisories\": [",
+      "   ],","-  \"releases\": {\"libz\": [\"1.0.0\", \"1.2.0\"]},","+  \"releases\": [{\"package\": \"libz\", \"version\": \"1.0.0\", \"day\": 0}],","+  \"releases_by_package\": {\"libz\": [{\"version\": \"1.0.0\", \"day\": 0}]},","   \"advisories\": ["
     ]],
     [42,46,[
       "      \"exploited\": false, \"overdue\": false}","-  ]","+  ],","+  \"scan_summary\": {\"scan_count\": 3,","+    \"by_deployment\": {\"d1\": {\"count\": 1, \"first_day\": 4, \"last_day\": 4,","+                             \"change_days\": [4]}}},","+  \"changes\": [{\"deployment_id\": \"d1\", \"day\": 5, \"criticality\": 5}],","+  \"change_summary\": {\"count\": 1, \"last_day\": 5,","+    \"by_deployment\": {\"d1\": {\"count\": 1, \"last_day\": 5}}},","+  \"plans\": [],",
-      "+  \"plan_summary\": {\"count\": 0, \"days\": [], \"slots_by_day\": {},","+    \"upgrades_by_day\": {}, \"upgrades_by_deployment\": {}},","+  \"exposure_summary\": {\"opened_count\": 1, \"closed_count\": 0,","+    \"opened_by_day\": {\"4\": 1}, \"closed_by_day\": {},","+    \"by_deployment\": {\"d1\": {\"opened\": 1, \"closed\": 0, \"open_days\": 4}}}"," }",
+      "+  \"plan_summary\": {\"count\": 0, \"days\": [], \"slots_by_day\": {},","+    \"upgrades_by_day\": {}, \"upgrades_by_deployment\": {}},","+  \"exposure_summary\": {\"opened_count\": 1, \"closed_count\": 0,","+    \"opened_by_day\": {\"4\": 1}, \"closed_by_day\": {},","+    \"by_deployment\": {\"d1\": {\"opened\": 1, \"closed\": 0, \"open_days\": 4}}}"," }"
     ]],
     [49,65,[
       "   the values in force on plan day `day` (a change applies from its day on).","-- `releases`: every released package, versions ascending (semver order).","-- `advisories`: sorted by `advisory_id`, all published advisories.","-- `open_exposures`: all open exposures on `highest_day` (which equals `day` for a valid new","-  plan), sorted by `deployment_id` then `advisory_id`.","+- Full histories: `releases`, `releases_by_package`, `advisories`, `changes`, `plans`.","+- Bounded summaries: `scan_summary`, `exposure_summary` (and `change_summary`,","+  `plan_summary` alongside the full lists).","+- `open_exposures`: all open exposures, sorted by `deployment_id` then `advisory_id`."," - Every field the service knows about the state needed to evaluate rules 3 and 4 is present.",
-      "-  If Optimizer needs any additional derived field that the service can know, ask in CONTRACT","-  and Builder will add it."," ",
+      "-  If Optimizer needs any additional derived field that the service can know, ask in CONTRACT","-  and Builder will add it."," "
     ]],
     [59,73,[
-      " ","-A JSON-serialisable list of upgrades, each a dict:","+A JSON-serialisable list of upgrades, each a dict (contract: deterministic `deployment_id`","+then `package` order):"," ",
-    ]],
+      " ","-A JSON-serialisable list of upgrades, each a dict:","+A JSON-serialisable list of upgrades, each a dict (contract: deterministic `deployment_id`","+then `package` order):"," "
+    ]]
   ],
   "stage-1/app/policy_runner.py":[
     [69,69,[
@@ -665,43 +739,43 @@ const traceHunks={
       "+        if entry is None:","+            entry = {\"opened\": 0, \"closed\": 0, \"open_days\": 0}","+            by_dep[dep_id] = entry","+        entry[\"opened\"] += 1","+        opened_text = str(exp[\"opened_day\"])","+        opened_by_day[opened_text] = opened_by_day.get(opened_text, 0) + 1","+        if exp[\"closed_day\"] is not None:","+            closed = exp[\"closed_day\"]","+            closed_count += 1","+            entry[\"closed\"] += 1",
       "+            closed_text = str(closed)","+            closed_by_day[closed_text] = closed_by_day.get(closed_text, 0) + 1","+            held = max(0, closed - exp[\"opened_day\"])","+        else:","+            held = max(0, current_day - exp[\"opened_day\"] + 1)","+        entry[\"open_days\"] += held","+    return {","+        \"opened_count\": len(svc.exposures_all),","+        \"closed_count\": closed_count,","+        \"opened_by_day\": opened_by_day,",
       "+        \"closed_by_day\": closed_by_day,","+        \"by_deployment\": by_dep,","+    }","+","+"," def build_snapshot(svc, day, slots):","-    \"\"\"Deep-copied JSON-serialisable snapshot handed to the policy module.\"\"\"","+    \"\"\"Deep-copied JSON-serialisable snapshot handed to the policy module.","+","+    Includes the full histories of releases, advisories, changes and plans and bounded",
-      "+    summaries for scans and exposure lifetimes, matching the Optimizer's CONTRACT.","+    \"\"\"","     deployments = []",
+      "+    summaries for scans and exposure lifetimes, matching the Optimizer's CONTRACT.","+    \"\"\"","     deployments = []"
     ]],
     [83,181,[
       "         })","-    releases = {}","-    for package in sorted(svc.versions_sorted):","-        releases[package] = [text for _tuple, text in svc.versions_sorted[package]]","+    releases = [{\"package\": row[\"package\"], \"version\": row[\"version\"], \"day\": row[\"day\"]}","+                for row in svc.releases]","+    releases_by_package = {}","+    for row in svc.releases:","+        releases_by_package.setdefault(row[\"package\"], []).append(","+            {\"version\": row[\"version\"], \"day\": row[\"day\"]})",
-      "     advisories = [_advisory_view(svc.advisories[a]) for a in sorted(svc.advisories)]",
+      "     advisories = [_advisory_view(svc.advisories[a]) for a in sorted(svc.advisories)]"
     ]],
     [101,202,[
-      "         })","+    changes = [copy.deepcopy(row) for row in svc.changes]","+    plans = [{\"day\": plan[\"day\"], \"slots\": plan[\"slots\"],","+              \"upgrades\": [dict(u) for u in plan[\"upgrades\"]]}","+             for plan in svc.plans_list]","     return {",
+      "         })","+    changes = [copy.deepcopy(row) for row in svc.changes]","+    plans = [{\"day\": plan[\"day\"], \"slots\": plan[\"slots\"],","+              \"upgrades\": [dict(u) for u in plan[\"upgrades\"]]}","+             for plan in svc.plans_list]","     return {"
     ]],
     [104,209,[
       "         \"slots\": slots,","+        \"last_day\": svc.accepted_day,","         \"highest_day\": day if day >= svc.accepted_day else svc.accepted_day,","         \"budget_ms\": POLICY_BUDGET_MS,","+        \"teams\": sorted(svc.teams.keys()),","         \"deployments\": deployments,","         \"releases\": releases,","+        \"releases_by_package\": releases_by_package,","         \"advisories\": advisories,","         \"open_exposures\": exposures,",
-      "+        \"scan_summary\": _scan_summary(svc),","+        \"changes\": changes,","+        \"change_summary\": _change_summary(svc),","+        \"plans\": plans,","+        \"plan_summary\": _plan_summary(svc),","+        \"exposure_summary\": _exposure_summary(svc, day),","     }",
+      "+        \"scan_summary\": _scan_summary(svc),","+        \"changes\": changes,","+        \"change_summary\": _change_summary(svc),","+        \"plans\": plans,","+        \"plan_summary\": _plan_summary(svc),","+        \"exposure_summary\": _exposure_summary(svc, day),","     }"
     ]],
     [213,327,[
-      "         self._module = None","+        self._function = None","         self._load_error = None",
+      "         self._module = None","+        self._function = None","         self._load_error = None"
     ]],
     [228,343,[
       "             spec.loader.exec_module(module)","-            if not callable(getattr(module, \"build_plan\", None)):","-                self._load_error = \"policy module has no build_plan\"","+            function = getattr(module, \"build_plan\", None)","+            if not callable(function):","+                function = getattr(module, \"plan_upgrades\", None)","+            if not callable(function):","+                self._load_error = \"policy module has no build_plan or plan_upgrades\"","                 return","             self._module = module",
-      "+            self._function = function","         except Exception as exc:  # noqa: BLE001",
+      "+            self._function = function","         except Exception as exc:  # noqa: BLE001"
     ]],
     [238,357,[
-      "         self._load()","-        if self._module is None:","+        if self._module is None or self._function is None:","             raise RuntimeError(self._load_error or \"policy module unavailable\")","+        function = self._function","         holder = {}",
+      "         self._load()","-        if self._module is None:","+        if self._module is None or self._function is None:","             raise RuntimeError(self._load_error or \"policy module unavailable\")","+        function = self._function","         holder = {}"
     ]],
     [244,364,[
-      "             try:","-                holder[\"value\"] = self._module.build_plan(copy.deepcopy(snapshot))","+                # `snapshot` is a fresh copy owned by this call; the module may keep or","+                # mutate it without touching service state.","+                holder[\"value\"] = function(snapshot)","             except BaseException as exc:  # noqa: BLE001",
-    ]],
-  ],
+      "             try:","-                holder[\"value\"] = self._module.build_plan(copy.deepcopy(snapshot))","+                # `snapshot` is a fresh copy owned by this call; the module may keep or","+                # mutate it without touching service state.","+                holder[\"value\"] = function(snapshot)","             except BaseException as exc:  # noqa: BLE001"
+    ]]
+  ]
 },
 "eb93cd4d00fd002157890ea7f200632ee71b649e":{
   "factory/ledger-1.md":[
     [28,28,[
-      " - BUILD 3978722ca3963cac13e593f54e5d4c7001074b10 posted by Builder 02:17:48Z; running Verifier and Evaluator verdicts. — `next` = WAIT_VERDICTS.","+- Verifier ACCEPT on 3978722c (02:21:27Z, `Not run: none`); Evaluator PASS on 3978722c (02:30:30Z). `next` = WAIT_BUILD waiting for the Optimizer's HANDOFF before closing. Builder moved HEAD to f8c30c4 (interface for Optimizer) ahead of handoff. Optimization box ends 03:23:41Z, grace to 03:33:41Z. — ACCEPT and PASS recorded on latest BUILD; objective stage does not close while optimization pending."," ",
+      " - BUILD 3978722ca3963cac13e593f54e5d4c7001074b10 posted by Builder 02:17:48Z; running Verifier and Evaluator verdicts. — `next` = WAIT_VERDICTS.","+- Verifier ACCEPT on 3978722c (02:21:27Z, `Not run: none`); Evaluator PASS on 3978722c (02:30:30Z). `next` = WAIT_BUILD waiting for the Optimizer's HANDOFF before closing. Builder moved HEAD to f8c30c4 (interface for Optimizer) ahead of handoff. Optimization box ends 03:23:41Z, grace to 03:33:41Z. — ACCEPT and PASS recorded on latest BUILD; objective stage does not close while optimization pending."," "
     ]],
     [33,34,[
-      " ## Expected next record","-ACCEPT or REJECT from Verifier; PASS or FAIL from Evaluator","+BLOCKED HANDOFF from Optimizer, then BUILD from Builder"," ",
-    ]],
-  ],
+      " ## Expected next record","-ACCEPT or REJECT from Verifier; PASS or FAIL from Evaluator","+BLOCKED HANDOFF from Optimizer, then BUILD from Builder"," "
+    ]]
+  ]
 },
 "818d8efe8fb90baa13b83a9e08e96ae432dead3a":{
   "stage-1/policy.py":[
@@ -731,8 +805,8 @@ const traceHunks={
       "+        _fill_spare_slots(snapshot, day, slots, deployments, released, advisories, picked)","+    picked.sort(key=lambda row: (row[2], row[3]))","+    return [{\"deployment_id\": dep_id, \"package\": package, \"version\": version}","+            for _, _, dep_id, package, version in picked]","+","+","+def _fill_spare_slots(snapshot: dict, day: int, slots: int,","+                      deployments: dict[str, dict], released: dict[str, list[str]],","+                      advisories: dict[str, list[dict]], picked: list) -> None:","+    \"\"\"Use otherwise-unused slots to move eligible packages to their newest release",
       "+    when that opens no known exposure.  These are legal upgrades under rule 3.\"\"\"","+    used = {(row[2], row[3]) for row in picked}","+    weekday = day % 7","+    for dep_id in sorted(deployments):","+        dep = deployments[dep_id]","+        if weekday not in dep[\"windows\"]:","+            continue","+        for package in sorted(dep[\"packages\"]):","+            if len(picked) >= slots:","+                return",
       "+            if (dep_id, package) in used:","+                continue","+            cur = _ver(dep[\"packages\"][package])","+            targets = [(_ver(v), v) for v in released.get(package, ()) if _ver(v) > cur]","+            if not targets:","+                continue","+            advs = advisories.get(package, ())","+            chosen = None","+            for v, version_text in reversed(targets):","+                if all(_inside(cur, adv[\"ranges\"]) or not _inside(v, adv[\"ranges\"])",
-      "+                       for adv in advs):","+                    chosen = version_text","+                    break","+            if chosen is not None:","+                picked.append((0, 0, dep_id, package, chosen))","+                used.add((dep_id, package))","+","+","+# Name used in the Optimizer's CONTRACT; kept as an alias for callers that chose it.","+plan_upgrades = build_plan",
-    ]],
+      "+                       for adv in advs):","+                    chosen = version_text","+                    break","+            if chosen is not None:","+                picked.append((0, 0, dep_id, package, chosen))","+                used.add((dep_id, package))","+","+","+# Name used in the Optimizer's CONTRACT; kept as an alias for callers that chose it.","+plan_upgrades = build_plan"
+    ]]
   ],
   "stage-1/test_policy_interface.py":[
     [0,1,[
@@ -776,48 +850,48 @@ const traceHunks={
       "+                              severity=rng.randint(‹masked›, ‹masked›), likelihood=rng.randint(‹masked›, ‹masked›)))","+    open_exposures = []","+    for d in deployments:","+        for pkg in d[‹masked›][:‹masked›]:","+            if pkg[‹masked›] == ‹masked›:","+                for a in advisories:","+                    if a[‹masked›] == pkg[‹masked›]:","+                        open_exposures.append(exp(d[‹masked›], a[‹masked›],","+                                                  a[‹masked›], pkg[‹masked›],","+                                                  fix_by=‹masked›))",
       "+                        break","+    snap = {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+            ‹masked›: deployments, ‹masked›: releases,","+            ‹masked›: advisories, ‹masked›: open_exposures}","+    t0 = time.perf_counter()","+    plan = POLICY.build_plan(snap)","+    elapsed_ms = (time.perf_counter() - t0) * ‹masked›","+    check_plan(snap, plan)","+    assert elapsed_ms < ‹masked›, f\"decision took {elapsed_ms:.1f} ms\"","+",
       "+","+def main():","+    passed = ‹masked›","+    for fn in TESTS:","+        try:","+            fn()","+        except Exception as exc:  # noqa: BLE001","+            print(f\"FAIL {fn.__name__}: {exc}\")","+        else:","+            passed += ‹masked›",
-      "+            print(f\"ok   {fn.__name__}\")","+    print(f\"passed {passed}/{len(TESTS)}\")","+    return ‹masked› if passed == len(TESTS) else ‹masked›","+","+","+if __name__ == ‹masked›:","+    raise SystemExit(main())",
-    ]],
-  ],
+      "+            print(f\"ok   {fn.__name__}\")","+    print(f\"passed {passed}/{len(TESTS)}\")","+    return ‹masked› if passed == len(TESTS) else ‹masked›","+","+","+if __name__ == ‹masked›:","+    raise SystemExit(main())"
+    ]]
+  ]
 },
 "cf1e5c01613bdb2399be9b9a2b8d39b5675eac5c":{
   "stage-1/app/config.py":[
     [7,7,[
-      " ","-POLICY_SWITCH = \"reference\"","+POLICY_SWITCH = \"optimized\"",
-    ]],
-  ],
+      " ","-POLICY_SWITCH = \"reference\"","+POLICY_SWITCH = \"optimized\""
+    ]]
+  ]
 },
 "2232cef808d057a7839732ebd1977e020212ec46":{
   "factory/ledger-1.md":[
     [30,30,[
       " ","+- Optimizer HANDOFF at 02:59:03Z (module stage-1/policy.py, 818d8ef); Builder BUILD cf1e5c01613bdb2399be9b9a2b8d39b5675eac5c at 03:00:47Z takes the module unchanged and switches to the optimized policy; Verifier ACCEPT on cf1e5c0 at 03:02:24Z (`Not run: none`). — waiting for Evaluator verdict on cf1e5c0.","+"," ## Current sha","-3978722ca3963cac13e593f54e5d4c7001074b10","+cf1e5c01613bdb2399be9b9a2b8d39b5675eac5c"," "," ## Expected next record","-BLOCKED HANDOFF from Optimizer, then BUILD from Builder","+PASS or FAIL from Evaluator (or CLOSE:cf1e5c0 if wait grace ends)",
-      " ",
-    ]],
-  ],
+      " "
+    ]]
+  ]
 },
 "b45732c7f230fa8faf61ec012642be629d64ae91":{
   "factory/ledger-1.md":[
     [10,10,[
       " ## Requirements","-- [ ] R1: deliver HTTP service, Dockerfile, RUN.md; healthy within 60 s; 50 concurrent requests; state survives restart; resource limits (§2) — Builder — pending","-- [ ] R2: days, versions, ranges, names; stale_time 409 and check order (§3-§4) — Builder — pending","-- [ ] R3: bearer auth 401/403, team isolation 404 not_found, POST /tokens rotation (§5) — Builder — pending","-- [ ] R4: POST /releases, POST /advisories, POST /advisories/{id}/exploited, GET /advisories/{id} (§6-§7) — Builder — pending","-- [ ] R5: POST /deployments/{id}/scans, GET /deployments/{id}, POST /deployments/{id}/changes (§8) — Builder — pending","-- [ ] R6: exposures lifecycle, fix_by, overdue, exploited, GET /exposures filters and pagination (§9) — Builder — pending","-- [ ] R7: plans follow rules 3 and 4, one plan per day, no state mutation (§10, §1) — Builder/Optimizer — pending","-- [ ] R8: GET /summary weights and risk (§11) — Builder — pending","-- [ ] R9: Idempotency-Key retries and reuse, refusals replayed, across restart (§12) — Builder — pending",
       "-- [ ] R10: GET /_test/export and POST /_test/import restore full state (§13) — Builder — pending","-- [ ] R11: policy beats the starting policy §14 on held quarters — Optimizer — pending","-- [ ] R12: Verifier ACCEPT on a BUILD sha — Verifier — pending","-- [ ] R13: Evaluator PASS on objective, latency and consistency gates — Evaluator — pending","+- [x] R1: deliver HTTP service, Dockerfile, RUN.md; healthy within 60 s; 50 concurrent requests; state survives restart; resource limits (§2) — Builder — Verifier ACCEPT cf1e5c0: shipped checks 8/8, A1..A19 pass, restart check passed","+- [x] R2: days, versions, ranges, names; stale_time 409 and check order (§3-§4) — Builder — Verifier ACCEPT cf1e5c0: A1..A19 pass","+- [x] R3: bearer auth 401/403, team isolation 404 not_found, POST /tokens rotation (§5) — Builder — Verifier ACCEPT cf1e5c0: A1..A19 pass","+- [x] R4: POST /releases, POST /advisories, POST /advisories/{id}/exploited, GET /advisories/{id} (§6-§7) — Builder — Verifier ACCEPT cf1e5c0: A1..A19 pass","+- [x] R5: POST /deployments/{id}/scans, GET /deployments/{id}, POST /deployments/{id}/changes (§8) — Builder — Verifier ACCEPT cf1e5c0: A1..A19 pass","+- [x] R6: exposures lifecycle, fix_by, overdue, exploited, GET /exposures filters and pagination (§9) — Builder — Verifier ACCEPT cf1e5c0: A1..A19 pass",
-      "+- [x] R7: plans follow rules 3 and 4, one plan per day, no state mutation (§10, §1) — Builder/Optimizer — Verifier ACCEPT cf1e5c0: A1..A19 pass","+- [x] R8: GET /summary weights and risk (§11) — Builder — Verifier ACCEPT cf1e5c0: A1..A19 pass","+- [x] R9: Idempotency-Key retries and reuse, refusals replayed, across restart (§12) — Builder — Verifier ACCEPT cf1e5c0: A1..A19 pass; restart check passed","+- [x] R10: GET /_test/export and POST /_test/import restore full state (§13) — Builder — Verifier ACCEPT cf1e5c0: A1..A19 pass","+- [x] R11: policy beats the starting policy §14 on held quarters — Optimizer — Evaluator PASS cf1e5c0: default mean +52.4453%, largest mean +61.5387%, 0 of 10 worse on both; audit clean","+- [x] R12: Verifier ACCEPT on a BUILD sha — Verifier — ACCEPT cf1e5c0 at 03:02:24Z, `Not run: none`","+- [x] R13: Evaluator PASS on objective, latency and consistency gates — Evaluator — PASS cf1e5c0 at 03:16:31Z: latency p50 0.63 ms / p99 24.9 ms / max 85.77 ms (budget 1000 ms), differential match, audit clean"," ",
+      "+- [x] R7: plans follow rules 3 and 4, one plan per day, no state mutation (§10, §1) — Builder/Optimizer — Verifier ACCEPT cf1e5c0: A1..A19 pass","+- [x] R8: GET /summary weights and risk (§11) — Builder — Verifier ACCEPT cf1e5c0: A1..A19 pass","+- [x] R9: Idempotency-Key retries and reuse, refusals replayed, across restart (§12) — Builder — Verifier ACCEPT cf1e5c0: A1..A19 pass; restart check passed","+- [x] R10: GET /_test/export and POST /_test/import restore full state (§13) — Builder — Verifier ACCEPT cf1e5c0: A1..A19 pass","+- [x] R11: policy beats the starting policy §14 on held quarters — Optimizer — Evaluator PASS cf1e5c0: default mean +52.4453%, largest mean +61.5387%, 0 of 10 worse on both; audit clean","+- [x] R12: Verifier ACCEPT on a BUILD sha — Verifier — ACCEPT cf1e5c0 at 03:02:24Z, `Not run: none`","+- [x] R13: Evaluator PASS on objective, latency and consistency gates — Evaluator — PASS cf1e5c0 at 03:16:31Z: latency p50 0.63 ms / p99 24.9 ms / max 85.77 ms (budget 1000 ms), differential match, audit clean"," "
     ]],
     [29,29,[
-      " - Verifier ACCEPT on 3978722c (02:21:27Z, `Not run: none`); Evaluator PASS on 3978722c (02:30:30Z). `next` = WAIT_BUILD waiting for the Optimizer's HANDOFF before closing. Builder moved HEAD to f8c30c4 (interface for Optimizer) ahead of handoff. Optimization box ends 03:23:41Z, grace to 03:33:41Z. — ACCEPT and PASS recorded on latest BUILD; objective stage does not close while optimization pending.","-"," - Optimizer HANDOFF at 02:59:03Z (module stage-1/policy.py, 818d8ef); Builder BUILD cf1e5c01613bdb2399be9b9a2b8d39b5675eac5c at 03:00:47Z takes the module unchanged and switches to the optimized policy; Verifier ACCEPT on cf1e5c0 at 03:02:24Z (`Not run: none`). — waiting for Evaluator verdict on cf1e5c0.","+- Evaluator PASS on cf1e5c0 at 03:16:31Z. `next` = CLOSE:cf1e5c0 ACCEPT and PASS on the latest BUILD. Tree clean, `git diff --quiet cf1e5c0 HEAD -- stage-1/` exit 0, no earlier stage folders. — closed stage 1."," ",
+      " - Verifier ACCEPT on 3978722c (02:21:27Z, `Not run: none`); Evaluator PASS on 3978722c (02:30:30Z). `next` = WAIT_BUILD waiting for the Optimizer's HANDOFF before closing. Builder moved HEAD to f8c30c4 (interface for Optimizer) ahead of handoff. Optimization box ends 03:23:41Z, grace to 03:33:41Z. — ACCEPT and PASS recorded on latest BUILD; objective stage does not close while optimization pending.","-"," - Optimizer HANDOFF at 02:59:03Z (module stage-1/policy.py, 818d8ef); Builder BUILD cf1e5c01613bdb2399be9b9a2b8d39b5675eac5c at 03:00:47Z takes the module unchanged and switches to the optimized policy; Verifier ACCEPT on cf1e5c0 at 03:02:24Z (`Not run: none`). — waiting for Evaluator verdict on cf1e5c0.","+- Evaluator PASS on cf1e5c0 at 03:16:31Z. `next` = CLOSE:cf1e5c0 ACCEPT and PASS on the latest BUILD. Tree clean, `git diff --quiet cf1e5c0 HEAD -- stage-1/` exit 0, no earlier stage folders. — closed stage 1."," "
     ]],
     [36,36,[
-      " ## Expected next record","-PASS or FAIL from Evaluator (or CLOSE:cf1e5c0 if wait grace ends)","+CONTRACT from all four (stage 2)"," ",
+      " ## Expected next record","-PASS or FAIL from Evaluator (or CLOSE:cf1e5c0 if wait grace ends)","+CONTRACT from all four (stage 2)"," "
     ]],
     [42,42,[
-      " ## Outcome","-open","+closed",
-    ]],
-  ],
+      " ## Outcome","-open","+closed"
+    ]]
+  ]
 },
 "3fff21e47fb6b06e65ac127e6ffc389711d3ab44":{
   "stage-2/Dockerfile":[
     [0,1,[
-      "+FROM python:3.12-slim","+","+WORKDIR /app","+COPY . /app","+","+ENV PORT=8000","+ENV DATA_DIR=/app/data","+EXPOSE 8000","+","+CMD [\"python3\", \"serve.py\"]",
-    ]],
+      "+FROM python:3.12-slim","+","+WORKDIR /app","+COPY . /app","+","+ENV PORT=8000","+ENV DATA_DIR=/app/data","+EXPOSE 8000","+","+CMD [\"python3\", \"serve.py\"]"
+    ]]
   ],
   "stage-2/INTERFACE.md":[
     [0,1,[
@@ -831,31 +905,31 @@ const traceHunks={
       "+","+## Returns","+","+A JSON-serialisable list of upgrades, each a dict (contract: deterministic `deployment_id`","+then `package` order):","+","+```json","+[{\"deployment_id\": \"d1\", \"package\": \"libz\", \"version\": \"1.2.0\"}]","+```","+",
       "+Rules the service validates on the return (spec §1 rules 3 and 4, §10):","+- length <= `slots`; at most one entry per `(deployment_id, package)`;","+- deployment exists, its `windows` include `day mod 7`, it runs `package`;","+- `version` is a released version of `package`, strictly newer than the installed one;","+- when fewer than `slots` entries are returned, no further legal upgrade that would close","+  an open exposure may exist.","+","+## Fallback","+","+The starting policy of spec §14 (`stage-1/app/reference_policy.py`). It is used when:",
       "+- `POLICY_SWITCH == \"reference\"`;","+- the module raises any exception, exceeds the wait limit (500 ms), or returns anything that","+  fails the rules above (the whole result is discarded and the reference plan is computed).","+","+## Switch","+","+`POLICY_SWITCH` in `stage-1/app/config.py`; values `\"reference\"` or `\"optimized\"`.","+Builder flips it to `\"optimized\"` only in a commit that takes a HANDOFF module unchanged.","+","+## Files",
-      "+","+- Builder: `stage-1/Dockerfile`, `stage-1/RUN.md`, `stage-1/serve.py`, `stage-1/app/**`,","+  `stage-1/selftest.py`","+- Optimizer: `stage-1/policy.py`, `stage-1/test_policy_interface.py`",
-    ]],
+      "+","+- Builder: `stage-1/Dockerfile`, `stage-1/RUN.md`, `stage-1/serve.py`, `stage-1/app/**`,","+  `stage-1/selftest.py`","+- Optimizer: `stage-1/policy.py`, `stage-1/test_policy_interface.py`"
+    ]]
   ],
   "stage-2/RUN.md":[
     [0,1,[
       "+# Exposure stage 1 — build and run","+","+Build the image:","+","+```sh","+docker build -t exposure-stage1 stage-1","+```","+","+Start the service (the service listens on `$PORT`, default 8000; state is stored under","+`$DATA_DIR`, default `/app/data`, inside the container filesystem so it survives restarts",
       "+of the same container):","+","+```sh","+docker run --rm -p 8000:8000 -e PORT=8000 exposure-stage1","+```","+","+Health check:","+","+```sh","+curl -s http://127.0.0.1:8000/health",
-      "+```","+","+Without Docker (Python 3.12 standard library only):","+","+```sh","+PORT=8000 DATA_DIR=./data python3 stage-1/serve.py","+```","+","+Policy switch: `stage-1/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`.",
-    ]],
+      "+```","+","+Without Docker (Python 3.12 standard library only):","+","+```sh","+PORT=8000 DATA_DIR=./data python3 stage-1/serve.py","+```","+","+Policy switch: `stage-1/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`."
+    ]]
   ],
   "stage-2/app/__init__.py":[
     [0,1,[
-      "+\"\"\"Exposure stage 1 service package.\"\"\"",
-    ]],
+      "+\"\"\"Exposure stage 1 service package.\"\"\""
+    ]]
   ],
   "stage-2/app/config.py":[
     [0,1,[
-      "+\"\"\"Configuration switch between the reference policy and the optimized policy module.","+","+POLICY_SWITCH is a constant in code.  \"reference\" uses the starting policy of spec §14","+implemented in the service; \"optimized\" calls stage-1/policy.py::build_plan and falls back","+to the reference policy if the module fails, is slow or returns an illegal plan.","+\"\"\"","+","+POLICY_SWITCH = \"optimized\"",
-    ]],
+      "+\"\"\"Configuration switch between the reference policy and the optimized policy module.","+","+POLICY_SWITCH is a constant in code.  \"reference\" uses the starting policy of spec §14","+implemented in the service; \"optimized\" calls stage-1/policy.py::build_plan and falls back","+to the reference policy if the module fails, is slow or returns an illegal plan.","+\"\"\"","+","+POLICY_SWITCH = \"optimized\""
+    ]]
   ],
   "stage-2/app/errors.py":[
     [0,1,[
       "+\"\"\"API errors.\"\"\"","+","+","+class ApiError(Exception):","+    def __init__(self, status, code, message):","+        super().__init__(message)","+        self.status = status","+        self.code = code","+        self.message = message","+",
-      "+    def body(self):","+        return {\"error\": {\"code\": self.code, \"message\": self.message}}","+","+","+def validation_failed(message=\"validation failed\"):","+    return ApiError(422, \"validation_failed\", message)",
-    ]],
+      "+    def body(self):","+        return {\"error\": {\"code\": self.code, \"message\": self.message}}","+","+","+def validation_failed(message=\"validation failed\"):","+    return ApiError(422, \"validation_failed\", message)"
+    ]]
   ],
   "stage-2/app/persistence.py":[
     [0,1,[
@@ -870,8 +944,8 @@ const traceHunks={
       "+        return self.seq","+","+    def wal_size(self):","+        try:","+            return os.fstat(self.wal_fd).st_size","+        except OSError:","+            return 0","+","+    def save_snapshot(self, state_dict, seq=None):","+        \"\"\"Atomically replace the snapshot and truncate the WAL.\"\"\"",
       "+        if seq is None:","+            seq = self.seq + 1","+        self.seq = seq","+        doc = {\"seq\": seq, \"state\": state_dict}","+        data = json.dumps(doc, separators=(\",\", \":\"), ensure_ascii=False).encode(\"utf-8\")","+        tmp = self.state_path + \".tmp\"","+        with open(tmp, \"wb\") as handle:","+            handle.write(data)","+            handle.flush()","+            os.fsync(handle.fileno())",
       "+        os.replace(tmp, self.state_path)","+        try:","+            dir_fd = os.open(self.data_dir, os.O_RDONLY)","+            try:","+                os.fsync(dir_fd)","+            finally:","+                os.close(dir_fd)","+        except OSError:","+            pass","+        try:",
-      "+            os.close(self.wal_fd)","+        except OSError:","+            pass","+        self._open_wal(truncate=True)","+        try:","+            os.fsync(self.wal_fd)","+        except OSError:","+            pass",
-    ]],
+      "+            os.close(self.wal_fd)","+        except OSError:","+            pass","+        self._open_wal(truncate=True)","+        try:","+            os.fsync(self.wal_fd)","+        except OSError:","+            pass"
+    ]]
   ],
   "stage-2/app/policy_runner.py":[
     [0,1,[
@@ -913,8 +987,8 @@ const traceHunks={
       "+            self._function = function","+        except Exception as exc:  # noqa: BLE001","+            self._load_error = str(exc)","+","+    def call(self, snapshot):","+        \"\"\"Call the module with a bounded wait.  Returns its result or raises.\"\"\"","+        self._load()","+        if self._module is None or self._function is None:","+            raise RuntimeError(self._load_error or \"policy module unavailable\")","+        function = self._function",
       "+        holder = {}","+","+        def run():","+            try:","+                # `snapshot` is a fresh copy owned by this call; the module may keep or","+                # mutate it without touching service state.","+                holder[\"value\"] = function(snapshot)","+            except BaseException as exc:  # noqa: BLE001","+                holder[\"error\"] = exc","+",
       "+        started = time.monotonic()","+        thread = threading.Thread(target=run, name=\"policy-call\", daemon=True)","+        thread.start()","+        thread.join(POLICY_WAIT_SECONDS)","+        if thread.is_alive():","+            raise TimeoutError(\"policy module exceeded the wait limit\")","+        if \"error\" in holder:","+            raise RuntimeError(str(holder[\"error\"]))","+        if time.monotonic() - started > POLICY_WAIT_SECONDS:","+            raise TimeoutError(\"policy module exceeded the wait limit\")",
-      "+        return holder.get(\"value\")",
-    ]],
+      "+        return holder.get(\"value\")"
+    ]]
   ],
   "stage-2/app/server.py":[
     [0,1,[
@@ -926,8 +1000,8 @@ const traceHunks={
       "+            if length < 0:","+                length = 0","+            raw_body = self.rfile.read(length) if length > 0 else b\"\"","+            service = self.server.service","+            status, body = service.handle(method, path, query, self.headers, raw_body)","+            self._send(status, body)","+        except Exception:","+            try:","+                self._send(500, {\"error\": {\"code\": \"internal_error\",","+                                           \"message\": \"internal error\"}})",
       "+            except Exception:","+                pass","+","+    def _send(self, status, body):","+        if status == 204 or body is None:","+            self.send_response(status)","+            self.send_header(\"Content-Length\", \"0\")","+            self.end_headers()","+            return","+        data = json.dumps(body, separators=(\",\", \":\"), ensure_ascii=False).encode(\"utf-8\")",
       "+        self.send_response(status)","+        self.send_header(\"Content-Type\", \"application/json\")","+        self.send_header(\"Content-Length\", str(len(data)))","+        self.end_headers()","+        self.wfile.write(data)","+","+","+def main():","+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))","+    port = int(os.environ.get(\"PORT\", \"8000\"))",
-      "+    data_dir = os.environ.get(\"DATA_DIR\") or os.path.join(root, \"data\")","+    service = Service(data_dir)","+    server = ExposureHTTPServer((\"0.0.0.0\", port), ExposureHandler)","+    server.service = service","+    try:","+        server.serve_forever(poll_interval=0.2)","+    except KeyboardInterrupt:","+        pass","+    finally:","+        server.server_close()",
-    ]],
+      "+    data_dir = os.environ.get(\"DATA_DIR\") or os.path.join(root, \"data\")","+    service = Service(data_dir)","+    server = ExposureHTTPServer((\"0.0.0.0\", port), ExposureHandler)","+    server.service = service","+    try:","+        server.serve_forever(poll_interval=0.2)","+    except KeyboardInterrupt:","+        pass","+    finally:","+        server.server_close()"
+    ]]
   ],
   "stage-2/app/state.py":[
     [0,1,[
@@ -1072,8 +1146,8 @@ const traceHunks={
       "+            idem = None","+            if route in IDEMPOTENT_ROUTES:","+                idem = {","+                    \"caller\": caller_id,","+                    \"key\": key,","+                    \"path\": path,","+                    \"body_canon\": canon,","+                    \"status\": status,","+                    \"body\": copy.deepcopy(response),","+                }",
       "+                self._apply_idem(idem)","+            if op is not None or idem is not None:","+                self.store.append({\"op\": op, \"idem\": idem})","+                if self.store.wal_size() > Store.COMPACT_BYTES:","+                    self.store.save_snapshot(self.export_state_dict())","+            return status, response","+        except ApiError as exc:","+            return exc.status, exc.body()","+        except Exception:","+            return 500, {\"error\": {\"code\": \"internal_error\", \"message\": \"internal error\"}}",
       "+","+    def _authenticate(self, headers):","+        auth = headers.get(\"Authorization\")","+        if type(auth) is not str:","+            raise ApiError(401, \"unauthenticated\", \"missing token\")","+        parts = auth.split(\" \", 1)","+        if len(parts) != 2 or parts[0].lower() != \"bearer\" or not parts[1]:","+            raise ApiError(401, \"unauthenticated\", \"missing token\")","+        caller = self.token_to_caller.get(parts[1])","+        if caller is None:",
-      "+            raise ApiError(401, \"unauthenticated\", \"unknown token\")","+        return caller",
-    ]],
+      "+            raise ApiError(401, \"unauthenticated\", \"unknown token\")","+        return caller"
+    ]]
   ],
   "stage-2/app/versions.py":[
     [0,1,[
@@ -1081,8 +1155,8 @@ const traceHunks={
       "+        return None","+    match = _VERSION_RE.fullmatch(text)","+    if match is None:","+        return None","+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))","+","+","+def parse_ranges(ranges):","+    \"\"\"Convert raw ranges into (introduced_tuple|None, fixed_tuple|None) pairs.\"\"\"","+    out = []",
       "+    for item in ranges:","+        intro = item[\"introduced\"]","+        fixed = item[\"fixed\"]","+        out.append((parse_version(intro) if intro is not None else None,","+                    parse_version(fixed) if fixed is not None else None))","+    return out","+","+","+def in_range(version_tuple, parsed_range):","+    intro, fixed = parsed_range",
       "+    if intro is not None and version_tuple < intro:","+        return False","+    if fixed is not None and version_tuple >= fixed:","+        return False","+    return True","+","+","+def in_ranges(version_tuple, parsed_ranges):","+    for parsed in parsed_ranges:","+        if in_range(version_tuple, parsed):",
-      "+            return True","+    return False",
-    ]],
+      "+            return True","+    return False"
+    ]]
   ],
   "stage-2/policy.py":[
     [0,1,[
@@ -1111,8 +1185,8 @@ const traceHunks={
       "+        _fill_spare_slots(snapshot, day, slots, deployments, released, advisories, picked)","+    picked.sort(key=lambda row: (row[2], row[3]))","+    return [{\"deployment_id\": dep_id, \"package\": package, \"version\": version}","+            for _, _, dep_id, package, version in picked]","+","+","+def _fill_spare_slots(snapshot: dict, day: int, slots: int,","+                      deployments: dict[str, dict], released: dict[str, list[str]],","+                      advisories: dict[str, list[dict]], picked: list) -> None:","+    \"\"\"Use otherwise-unused slots to move eligible packages to their newest release",
       "+    when that opens no known exposure.  These are legal upgrades under rule 3.\"\"\"","+    used = {(row[2], row[3]) for row in picked}","+    weekday = day % 7","+    for dep_id in sorted(deployments):","+        dep = deployments[dep_id]","+        if weekday not in dep[\"windows\"]:","+            continue","+        for package in sorted(dep[\"packages\"]):","+            if len(picked) >= slots:","+                return",
       "+            if (dep_id, package) in used:","+                continue","+            cur = _ver(dep[\"packages\"][package])","+            targets = [(_ver(v), v) for v in released.get(package, ()) if _ver(v) > cur]","+            if not targets:","+                continue","+            advs = advisories.get(package, ())","+            chosen = None","+            for v, version_text in reversed(targets):","+                if all(_inside(cur, adv[\"ranges\"]) or not _inside(v, adv[\"ranges\"])",
-      "+                       for adv in advs):","+                    chosen = version_text","+                    break","+            if chosen is not None:","+                picked.append((0, 0, dep_id, package, chosen))","+                used.add((dep_id, package))","+","+","+# Name used in the Optimizer's CONTRACT; kept as an alias for callers that chose it.","+plan_upgrades = build_plan",
-    ]],
+      "+                       for adv in advs):","+                    chosen = version_text","+                    break","+            if chosen is not None:","+                picked.append((0, 0, dep_id, package, chosen))","+                used.add((dep_id, package))","+","+","+# Name used in the Optimizer's CONTRACT; kept as an alias for callers that chose it.","+plan_upgrades = build_plan"
+    ]]
   ],
   "stage-2/selftest.py":[
     [0,1,[
@@ -1150,14 +1224,14 @@ const traceHunks={
       "+        c = h.client","+        check(c.get(‹masked›, ‹masked›)[‹masked›][‹masked›] == ‹masked›, ‹masked›)","+        st5, b5 = c.post(‹masked›, ‹masked›,","+                         {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›}, key)","+        check(st5 == ‹masked› and b5 == b1, ‹masked›)","+        export_after = c.get(‹masked›)[‹masked›]","+        check(export_before[‹masked›] == export_after[‹masked›], ‹masked›)","+","+        # import invalid and tampered","+        check(c.request(‹masked›, ‹masked›, body={‹masked›: ‹masked›})[‹masked›] == ‹masked›,",
       "+              ‹masked›)","+        bad = json.loads(json.dumps(export_after))","+        bad[‹masked›][‹masked›] = ‹masked›","+        check(c.request(‹masked›, ‹masked›, body=bad)[‹masked›] == ‹masked›, ‹masked›)","+        # valid import into fresh harness restores","+        h2 = Harness()","+        try:","+            st, _ = h2.client.request(‹masked›, ‹masked›, body=export_after)","+            check(st == ‹masked›, ‹masked›)","+            check(h2.client.get(‹masked›, ‹masked›)[‹masked›] ==",
       "+                  c.get(‹masked›, ‹masked›)[‹masked›], ‹masked›)","+            check(h2.client.get(‹masked›)[‹masked›][‹masked›] ==","+                  export_after[‹masked›], ‹masked›)","+        finally:","+            h2.close()","+","+        # reset invalid changes nothing","+        st, _ = c.request(‹masked›, ‹masked›, body={‹masked›: []})","+        check(st == ‹masked›, ‹masked›)","+        check(c.get(‹masked›, ‹masked›)[‹masked›][‹masked›] == ‹masked›, ‹masked›)",
-      "+","+        print(‹masked›)","+    finally:","+        h.close()","+","+","+if __name__ == ‹masked›:","+    run()",
-    ]],
+      "+","+        print(‹masked›)","+    finally:","+        h.close()","+","+","+if __name__ == ‹masked›:","+    run()"
+    ]]
   ],
   "stage-2/serve.py":[
     [0,1,[
       "+#!/usr/bin/env python3","+\"\"\"Start the Exposure stage 1 service.\"\"\"","+","+import os","+import sys","+","+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))","+","+from app.server import main  # noqa: E402","+",
-      "+if __name__ == \"__main__\":","+    main()",
-    ]],
+      "+if __name__ == \"__main__\":","+    main()"
+    ]]
   ],
   "stage-2/test_policy_interface.py":[
     [0,1,[
@@ -1201,9 +1275,9 @@ const traceHunks={
       "+                              severity=rng.randint(‹masked›, ‹masked›), likelihood=rng.randint(‹masked›, ‹masked›)))","+    open_exposures = []","+    for d in deployments:","+        for pkg in d[‹masked›][:‹masked›]:","+            if pkg[‹masked›] == ‹masked›:","+                for a in advisories:","+                    if a[‹masked›] == pkg[‹masked›]:","+                        open_exposures.append(exp(d[‹masked›], a[‹masked›],","+                                                  a[‹masked›], pkg[‹masked›],","+                                                  fix_by=‹masked›))",
       "+                        break","+    snap = {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+            ‹masked›: deployments, ‹masked›: releases,","+            ‹masked›: advisories, ‹masked›: open_exposures}","+    t0 = time.perf_counter()","+    plan = POLICY.build_plan(snap)","+    elapsed_ms = (time.perf_counter() - t0) * ‹masked›","+    check_plan(snap, plan)","+    assert elapsed_ms < ‹masked›, f\"decision took {elapsed_ms:.1f} ms\"","+",
       "+","+def main():","+    passed = ‹masked›","+    for fn in TESTS:","+        try:","+            fn()","+        except Exception as exc:  # noqa: BLE001","+            print(f\"FAIL {fn.__name__}: {exc}\")","+        else:","+            passed += ‹masked›",
-      "+            print(f\"ok   {fn.__name__}\")","+    print(f\"passed {passed}/{len(TESTS)}\")","+    return ‹masked› if passed == len(TESTS) else ‹masked›","+","+","+if __name__ == ‹masked›:","+    raise SystemExit(main())",
-    ]],
-  ],
+      "+            print(f\"ok   {fn.__name__}\")","+    print(f\"passed {passed}/{len(TESTS)}\")","+    return ‹masked› if passed == len(TESTS) else ‹masked›","+","+","+if __name__ == ‹masked›:","+    raise SystemExit(main())"
+    ]]
+  ]
 },
 "a6239982d425c566f8f969289cc804a61792ab26":{
   "factory/ledger-2.md":[
@@ -1211,82 +1285,82 @@ const traceHunks={
       "+# Stage ledger","+","+## Stage","+2","+","+## Stage started: 2026-12-21T03:18:40Z","+","+## Objective: yes","+","+## Requirements",
       "+- [ ] R1: ecosystems `plain|wren|heron|crane` on releases, advisories, scans; default plain; invalid 422; ecosystem carried on every package record and exposure; packages ordered by ecosystem then package (§Ecosystems) — Builder — pending","+- [ ] R2: per-ecosystem version syntax and order (plain, wren, heron, crane); same version by order; text kept as written; invalid or >64 chars 422 (§Versions) — Builder — pending","+- [ ] R3: GET /exposures `ecosystem` filter, invalid 422 (§Ecosystems) — Builder — pending","+- [ ] R4: plan slots: one slot per non-plain package+version across deployments, per-upgrade for plain; rules 3 and 4 count slots (§Plans) — Builder/Optimizer — pending","+- [ ] R5: POST /yanks feed, idempotent, unknown_release 409, already_yanked 409; yanked releases not upgradable, still scannable (§Yanked releases) — Builder — pending","+- [ ] R6: POST /freezes team/ops, 404 unknown/other team, from>=day, until>=from, idempotent; frozen days excluded from plans (§Freezes) — Builder — pending","+- [ ] R7: POST /_test/import accepts stage-1 export, plain packages, prior responses repeated (§Upgrades) — Builder — pending","+- [ ] R8: GET /dashboard page, no token, no external loads, all required data-testid elements and behaviors (§Dashboard) — Builder — pending","+- [ ] R9: stage-1 requirements continue to apply (§ stage-2 header) — Builder — pending","+- [ ] R10: policy beats the stage-2 starting policy on held quarters with its own fresh seeds — Optimizer — pending",
       "+- [ ] R11: Verifier ACCEPT on a BUILD sha — Verifier — pending","+- [ ] R12: Evaluator PASS on objective, latency and consistency gates — Evaluator — pending","+","+## Decisions","+- Opened stage 2: copied `stage-1/` to `stage-2/` (commit 3fff21e) and posted ASSIGN parts 1/4..4/4 (rendered TASK.md + stage-2 spec) to Builder, Optimizer, Verifier, Evaluator with `Objective: yes`.","+[redacted · local session diagnostic]","+","+## Current sha","+none","+",
-      "+## Expected next record","+CONTRACT from all four","+","+## Fix rounds used","+0","+","+## Outcome","+open",
-    ]],
-  ],
+      "+## Expected next record","+CONTRACT from all four","+","+## Fix rounds used","+0","+","+## Outcome","+open"
+    ]]
+  ]
 },
 "4ef80d54e3881e4c0354e26d7f524544fc883068":{
   "stage-2/INTERFACE.md":[
     [1,1,[
-      "-# Stage 1 interface (Builder <-> Optimizer)","+# Stage 2 interface (Builder <-> Optimizer)"," ","-Policy module: `stage-1/policy.py` (owned by Optimizer).","-Interface test: `stage-1/test_policy_interface.py` (owned by Optimizer).","-Everything else under `stage-1/` is owned by Builder.","+Policy module: `stage-2/policy.py` (owned by Optimizer).","+Interface tests: `stage-2/test_policy_interface.py` (owned by Optimizer).","+Everything else under `stage-2/` is owned by Builder."," ",
+      "-# Stage 1 interface (Builder <-> Optimizer)","+# Stage 2 interface (Builder <-> Optimizer)"," ","-Policy module: `stage-1/policy.py` (owned by Optimizer).","-Interface test: `stage-1/test_policy_interface.py` (owned by Optimizer).","-Everything else under `stage-1/` is owned by Builder.","+Policy module: `stage-2/policy.py` (owned by Optimizer).","+Interface tests: `stage-2/test_policy_interface.py` (owned by Optimizer).","+Everything else under `stage-2/` is owned by Builder."," "
     ]],
     [9,9,[
-      " ```python","-# stage-1/policy.py","+# stage-2/policy.py"," def plan_upgrades(snapshot: dict) -> list[dict]: ...",
+      " ```python","-# stage-1/policy.py","+# stage-2/policy.py"," def plan_upgrades(snapshot: dict) -> list[dict]: ..."
     ]],
     [14,14,[
-      " ","-Synchronous, pure, no I/O, no network, no access to service internals. Called at most once","-per `POST /plans`. Must return within `snapshot[\"budget_ms\"]` milliseconds (soft budget; the","-service stops waiting at 500 ms and uses the fallback).","+Synchronous, pure, stdlib only, deterministic, no I/O or network. Called at most once per","+accepted new `POST /plans`, after body/idempotency/stale checks. Must return within","+`snapshot[\"budget_ms\"]` ms (service stops waiting at 500 ms and uses the fallback)."," ",
+      " ","-Synchronous, pure, no I/O, no network, no access to service internals. Called at most once","-per `POST /plans`. Must return within `snapshot[\"budget_ms\"]` milliseconds (soft budget; the","-service stops waiting at 500 ms and uses the fallback).","+Synchronous, pure, stdlib only, deterministic, no I/O or network. Called at most once per","+accepted new `POST /plans`, after body/idempotency/stale checks. Must return within","+`snapshot[\"budget_ms\"]` ms (service stops waiting at 500 ms and uses the fallback)."," "
     ]],
     [20,20,[
       " ","+The stage-1 snapshot fields are kept and extended with ecosystems, yanks, freezes and the","+slot-sharing rule:","+"," ```json"," {","-  \"day\": 7,","-  \"slots\": 12,","-  \"last_day\": 7,","-  \"highest_day\": 7,",
-      "-  \"budget_ms\": 400,","+  \"day\": 7, \"slots\": 12, \"last_day\": 7, \"highest_day\": 7, \"budget_ms\": 400,","   \"teams\": [\"t1\"],",
+      "-  \"budget_ms\": 400,","+  \"day\": 7, \"slots\": 12, \"last_day\": 7, \"highest_day\": 7, \"budget_ms\": 400,","   \"teams\": [\"t1\"],"
     ]],
     [31,30,[
       "      \"windows\": [0, 3],","-     \"packages\": [{\"package\": \"libz\", \"version\": \"1.0.0\"}],","-     \"last_scan_day\": 4}","+     \"packages\": [{\"ecosystem\": \"heron\", \"package\": \"libz\", \"version\": \"1.9\"}],","+     \"last_scan_day\": 4, \"frozen\": false}","+  ],","+  \"releases\": [","+    {\"ecosystem\": \"heron\", \"package\": \"libz\", \"version\": \"2.0\", \"day\": 0,","+     \"yanked\": false, \"yanked_day\": null}","+  ],",
       "+  \"releases_by_package\": {","+    \"heron\": {\"libz\": [{\"version\": \"2.0\", \"day\": 0, \"yanked\": false,","+                       \"yanked_day\": null}]}","+  },","+  \"yanks\": [","+    {\"ecosystem\": \"heron\", \"package\": \"libz\", \"version\": \"2.0\", \"day\": 9}","   ],","-  \"releases\": [{\"package\": \"libz\", \"version\": \"1.0.0\", \"day\": 0}],","-  \"releases_by_package\": {\"libz\": [{\"version\": \"1.0.0\", \"day\": 0}]},","   \"advisories\": [",
-      "-    {\"advisory_id\": \"A1\", \"package\": \"libz\",","-     \"ranges\": [{\"introduced\": \"1.0.0\", \"fixed\": \"1.2.0\"}],","+    {\"advisory_id\": \"A1\", \"ecosystem\": \"heron\", \"package\": \"libz\",","+     \"ranges\": [{\"introduced\": \"1.0\", \"fixed\": \"2.0\"}],","      \"severity\": 75, \"likelihood\": 120,",
+      "-    {\"advisory_id\": \"A1\", \"package\": \"libz\",","-     \"ranges\": [{\"introduced\": \"1.0.0\", \"fixed\": \"1.2.0\"}],","+    {\"advisory_id\": \"A1\", \"ecosystem\": \"heron\", \"package\": \"libz\",","+     \"ranges\": [{\"introduced\": \"1.0\", \"fixed\": \"2.0\"}],","      \"severity\": 75, \"likelihood\": 120,"
     ]],
     [43,51,[
       "   \"open_exposures\": [","-    {\"deployment_id\": \"d1\", \"advisory_id\": \"A1\", \"package\": \"libz\",","-     \"version\": \"1.0.0\", \"opened_day\": 4, \"fix_by\": 34,","+    {\"deployment_id\": \"d1\", \"advisory_id\": \"A1\", \"ecosystem\": \"heron\",","+     \"package\": \"libz\", \"version\": \"1.9\", \"opened_day\": 4, \"fix_by\": 34,","      \"exploited\": false, \"overdue\": false}","   ],","+  \"freezes\": [","+    {\"deployment_id\": \"d1\", \"from\": 12, \"until\": 15, \"day\": 10}","+  ],",
-      "   \"scan_summary\": {\"scan_count\": 3,",
+      "   \"scan_summary\": {\"scan_count\": 3,"
     ]],
     [62,73,[
       " ","-- `deployments`: sorted by `deployment_id`; `packages` sorted by `package`; `version` is what","-  the latest scan reported (or `[]` before the first scan). `criticality` and `windows` are","-  the values in force on plan day `day` (a change applies from its day on).","-- Full histories: `releases`, `releases_by_package`, `advisories`, `changes`, `plans`.","-- Bounded summaries: `scan_summary`, `exposure_summary` (and `change_summary`,","-  `plan_summary` alongside the full lists).","-- `open_exposures`: all open exposures, sorted by `deployment_id` then `advisory_id`.","-- Every field the service knows about the state needed to evaluate rules 3 and 4 is present.","+- `deployments` sorted by `deployment_id`; `packages` sorted by ecosystem then package;",
-      "+  `frozen` is true when plan day is in any freeze of the deployment.","+- Package identity everywhere is `(ecosystem, package)`. Versions are text as written,","+  ordered by the ecosystem's rules (plain, wren, heron, crane).","+- `releases` lists every release with its yank state; `yanks` is the full yank history.","+- `advisories` sorted by `advisory_id`; `plans[].upgrades[]` carry","+  `{deployment_id, ecosystem, package, version}`.","+- `freezes` is the full freeze history; `open_exposures` carries ecosystem.","+- Optimizer may ask in CONTRACT for any further field the service can know; Builder adds it."," ",
+      "+  `frozen` is true when plan day is in any freeze of the deployment.","+- Package identity everywhere is `(ecosystem, package)`. Versions are text as written,","+  ordered by the ecosystem's rules (plain, wren, heron, crane).","+- `releases` lists every release with its yank state; `yanks` is the full yank history.","+- `advisories` sorted by `advisory_id`; `plans[].upgrades[]` carry","+  `{deployment_id, ecosystem, package, version}`.","+- `freezes` is the full freeze history; `open_exposures` carries ecosystem.","+- Optimizer may ask in CONTRACT for any further field the service can know; Builder adds it."," "
     ]],
     [73,85,[
       " ","-A JSON-serialisable list of upgrades, each a dict (contract: deterministic `deployment_id`","-then `package` order):","+A JSON-serialisable list of upgrades, each exactly:"," "," ```json","-[{\"deployment_id\": \"d1\", \"package\": \"libz\", \"version\": \"1.2.0\"}]","+{\"deployment_id\": \"d1\", \"ecosystem\": \"heron\", \"package\": \"libz\", \"version\": \"2.0\"}"," ```"," ",
       "-Rules the service validates on the return (spec §1 rules 3 and 4, §10):","-- length <= `slots`; at most one entry per `(deployment_id, package)`;","-- deployment exists, its `windows` include `day mod 7`, it runs `package`;","-- `version` is a released version of `package`, strictly newer than the installed one;","-- when fewer than `slots` entries are returned, no further legal upgrade that would close","-  an open exposure may exist.","+Rules the service validates (spec §1 rules 3-4 as amended by stage 2):","+- not frozen on `day`; `windows` include `day mod 7`; package (ecosystem+name) is installed","+  with a running version; target is a released, not-yanked version (same version by the","+  ecosystem order) strictly newer than the running one; at most one upgrade per",
-      "+  `(deployment_id, ecosystem, package)`;","+- slot cost: one slot per distinct `(ecosystem, package, version-as-released)` for","+  non-plain ecosystems, one slot per upgrade for `plain`; total cost <= `slots`;","+- when total cost < `slots`, no further legal exposure-closing upgrade may exist.","+- Canonical return order (Optimizer CONTRACT): `deployment_id`, then `ecosystem`, `package`."," ",
+      "+  `(deployment_id, ecosystem, package)`;","+- slot cost: one slot per distinct `(ecosystem, package, version-as-released)` for","+  non-plain ecosystems, one slot per upgrade for `plain`; total cost <= `slots`;","+- when total cost < `slots`, no further legal exposure-closing upgrade may exist.","+- Canonical return order (Optimizer CONTRACT): `deployment_id`, then `ecosystem`, `package`."," "
     ]],
     [89,103,[
-      " ","-The starting policy of spec §14 (`stage-1/app/reference_policy.py`). It is used when:","-- `POLICY_SWITCH == \"reference\"`;","-- the module raises any exception, exceeds the wait limit (500 ms), or returns anything that","-  fails the rules above (the whole result is discarded and the reference plan is computed).","+The stage-2 starting policy (stage-1 §14 with ecosystem versions, shared slots, no frozen","+deployment and no yanked release) implemented in `stage-2/app/reference_policy.py` /","+`policy_runner.py`. Used when the switch is `reference`, or when the module raises, exceeds","+the wait, or returns a malformed/illegal plan."," ",
+      " ","-The starting policy of spec §14 (`stage-1/app/reference_policy.py`). It is used when:","-- `POLICY_SWITCH == \"reference\"`;","-- the module raises any exception, exceeds the wait limit (500 ms), or returns anything that","-  fails the rules above (the whole result is discarded and the reference plan is computed).","+The stage-2 starting policy (stage-1 §14 with ecosystem versions, shared slots, no frozen","+deployment and no yanked release) implemented in `stage-2/app/reference_policy.py` /","+`policy_runner.py`. Used when the switch is `reference`, or when the module raises, exceeds","+the wait, or returns a malformed/illegal plan."," "
     ]],
     [96,110,[
-      " ","-`POLICY_SWITCH` in `stage-1/app/config.py`; values `\"reference\"` or `\"optimized\"`.","-Builder flips it to `\"optimized\"` only in a commit that takes a HANDOFF module unchanged.","+`POLICY_SWITCH` in `stage-2/app/config.py`; values `\"reference\"` or `\"optimized\"`."," ",
+      " ","-`POLICY_SWITCH` in `stage-1/app/config.py`; values `\"reference\"` or `\"optimized\"`.","-Builder flips it to `\"optimized\"` only in a commit that takes a HANDOFF module unchanged.","+`POLICY_SWITCH` in `stage-2/app/config.py`; values `\"reference\"` or `\"optimized\"`."," "
     ]],
     [101,114,[
-      " ","-- Builder: `stage-1/Dockerfile`, `stage-1/RUN.md`, `stage-1/serve.py`, `stage-1/app/**`,","-  `stage-1/selftest.py`","-- Optimizer: `stage-1/policy.py`, `stage-1/test_policy_interface.py`","+- Builder: `stage-2/Dockerfile`, `stage-2/RUN.md`, `stage-2/serve.py`, `stage-2/app/**`,","+  `stage-2/selftest.py`","+- Optimizer: `stage-2/policy.py`, `stage-2/test_policy_interface.py`",
-    ]],
-  ],
+      " ","-- Builder: `stage-1/Dockerfile`, `stage-1/RUN.md`, `stage-1/serve.py`, `stage-1/app/**`,","-  `stage-1/selftest.py`","-- Optimizer: `stage-1/policy.py`, `stage-1/test_policy_interface.py`","+- Builder: `stage-2/Dockerfile`, `stage-2/RUN.md`, `stage-2/serve.py`, `stage-2/app/**`,","+  `stage-2/selftest.py`","+- Optimizer: `stage-2/policy.py`, `stage-2/test_policy_interface.py`"
+    ]]
+  ]
 },
 "93e98d4bdedf1bee4c4467637d6e3ecdc0469c5c":{
   "stage-2/.gitignore":[
     [0,1,[
-      "+__pycache__/","+*.pyc","+data/",
-    ]],
+      "+__pycache__/","+*.pyc","+data/"
+    ]]
   ],
   "stage-2/RUN.md":[
     [1,1,[
-      "-# Exposure stage 1 — build and run","+# Exposure stage 2 - build and run"," ",
+      "-# Exposure stage 1 — build and run","+# Exposure stage 2 - build and run"," "
     ]],
     [5,5,[
-      " ```sh","-docker build -t exposure-stage1 stage-1","+docker build -t exposure-stage2 stage-2"," ```",
+      " ```sh","-docker build -t exposure-stage1 stage-1","+docker build -t exposure-stage2 stage-2"," ```"
     ]],
     [13,13,[
-      " ```sh","-docker run --rm -p 8000:8000 -e PORT=8000 exposure-stage1","+docker run --rm -p 8000:8000 -e PORT=8000 exposure-stage2"," ```"," ","-Health check:","+Health check and operations dashboard (dashboard needs no token):"," ",
+      " ```sh","-docker run --rm -p 8000:8000 -e PORT=8000 exposure-stage1","+docker run --rm -p 8000:8000 -e PORT=8000 exposure-stage2"," ```"," ","-Health check:","+Health check and operations dashboard (dashboard needs no token):"," "
     ]],
     [20,20,[
-      " curl -s http://127.0.0.1:8000/health","+open http://127.0.0.1:8000/dashboard"," ```",
+      " curl -s http://127.0.0.1:8000/health","+open http://127.0.0.1:8000/dashboard"," ```"
     ]],
     [25,26,[
-      " ```sh","-PORT=8000 DATA_DIR=./data python3 stage-1/serve.py","+PORT=8000 DATA_DIR=./data python3 stage-2/serve.py"," ```"," ","-Policy switch: `stage-1/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`.","+Policy switch: `stage-2/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`.",
-    ]],
+      " ```sh","-PORT=8000 DATA_DIR=./data python3 stage-1/serve.py","+PORT=8000 DATA_DIR=./data python3 stage-2/serve.py"," ```"," ","-Policy switch: `stage-1/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`.","+Policy switch: `stage-2/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`."
+    ]]
   ],
   "stage-2/app/config.py":[
     [2,2,[
       " ","-POLICY_SWITCH is a constant in code.  \"reference\" uses the starting policy of spec §14","-implemented in the service; \"optimized\" calls stage-1/policy.py::build_plan and falls back","-to the reference policy if the module fails, is slow or returns an illegal plan.","+POLICY_SWITCH is a constant in code.  \"reference\" uses the stage-2 starting policy","+implemented in the service; \"optimized\" calls stage-2/policy.py and falls back to the","+reference policy if the module fails, is slow, or returns an illegal plan."," \"\"\""," ","-POLICY_SWITCH = \"optimized\"",
-      "+POLICY_SWITCH = \"reference\"",
-    ]],
+      "+POLICY_SWITCH = \"reference\""
+    ]]
   ],
   "stage-2/app/dashboard.py":[
     [0,1,[
@@ -1334,75 +1408,75 @@ const traceHunks={
       "+        return;","+      }","+      hideError();","+      renderExposures(Array.isArray(page.exposures) ? page.exposures : []);","+      fleet.hidden = false;","+      loaded = true;","+      statusEl.textContent = \"Exposures loaded.\";","+    } catch (err) {","+      if (mine !== sequence) {","+        return;",
       "+      }","+      showError(err && err.message ? err.message : \"Could not load exposures.\");","+    }","+  }","+","+  openButton.addEventListener(\"click\", loadFleet);","+  refreshButton.addEventListener(\"click\", loadFleet);","+  ecoSelect.addEventListener(\"change\", function () {","+    if (loaded) {","+      reloadExposures();",
       "+    }","+  });","+  tokenInput.addEventListener(\"keydown\", function (event) {","+    if (event.key === \"Enter\") {","+      loadFleet();","+    }","+  });","+","+  clearFleet();","+  errorBox.hidden = true;",
-      "+})();","+<\/script>","+<\/body>","+<\/html>","+\"\"\"",
-    ]],
+      "+})();","+<\/script>","+<\/body>","+<\/html>","+\"\"\""
+    ]]
   ],
   "stage-2/app/persistence.py":[
     [14,14,[
-      " class Store:","-    COMPACT_BYTES = 16 * 1024 * 1024","+    COMPACT_BYTES = 256 * 1024 * 1024"," ",
-    ]],
+      " class Store:","-    COMPACT_BYTES = 16 * 1024 * 1024","+    COMPACT_BYTES = 256 * 1024 * 1024"," "
+    ]]
   ],
   "stage-2/app/policy_runner.py":[
     [1,1,[
-      "-\"\"\"Policy snapshot, reference plan (spec §14), optimized-plan validation and invocation.","+\"\"\"Policy snapshot, stage-2 starting policy, optimized-plan validation and invocation.\"\"\""," ","-The service talks to the Optimizer's module through `build_plan(snapshot) -> list[dict]`,","-runs it with a bounded wait, validates the returned plan against spec §1 rules 3 and 4, and","-falls back to the starting policy of §14 on any failure.","-\"\"\"","-","-import copy"," import importlib.util",
+      "-\"\"\"Policy snapshot, reference plan (spec §14), optimized-plan validation and invocation.","+\"\"\"Policy snapshot, stage-2 starting policy, optimized-plan validation and invocation.\"\"\""," ","-The service talks to the Optimizer's module through `build_plan(snapshot) -> list[dict]`,","-runs it with a bounded wait, validates the returned plan against spec §1 rules 3 and 4, and","-falls back to the starting policy of §14 on any failure.","-\"\"\"","-","-import copy"," import importlib.util"
     ]],
     [14,8,[
-      " ","-from .versions import in_ranges, parse_version","+from .versions import ECOSYSTEM_SET, in_ranges, version_order"," ",
+      " ","-from .versions import in_ranges, parse_version","+from .versions import ECOSYSTEM_SET, in_ranges, version_order"," "
     ]],
     [22,16,[
       " ","+def _advisory_view(advisory):","+    return {","+        \"advisory_id\": advisory[\"advisory_id\"],","+        \"ecosystem\": advisory[\"ecosystem\"],","+        \"package\": advisory[\"package\"],","+        \"ranges\": [{\"introduced\": r[\"introduced\"], \"fixed\": r[\"fixed\"]}","+                   for r in advisory[\"ranges\"]],","+        \"severity\": advisory[\"severity\"],","+        \"likelihood\": advisory[\"likelihood\"],",
-      "+        \"published_day\": advisory[\"published_day\"],","+        \"exploited_day\": advisory[\"exploited_day\"],","+    }","+","+"," class PlanContext:","-    \"\"\"Per-request caches for finding the oldest closing release.\"\"\"","+    \"\"\"Per-request caches for ecosystem orders and the oldest closing release.\"\"\""," ",
+      "+        \"published_day\": advisory[\"published_day\"],","+        \"exploited_day\": advisory[\"exploited_day\"],","+    }","+","+"," class PlanContext:","-    \"\"\"Per-request caches for finding the oldest closing release.\"\"\"","+    \"\"\"Per-request caches for ecosystem orders and the oldest closing release.\"\"\""," "
     ]],
     [29,37,[
       "         self.closer_cache = {}","-        self.parsed_cache = {}","-","-    def parsed(self, version_text):","-        result = self.parsed_cache.get(version_text)","-        if result is None:","-            result = parse_version(version_text)","-            self.parsed_cache[version_text] = result","+        self.order_cache = {}","+",
       "+    def order(self, ecosystem, text):","+        key = (ecosystem, text)","+        if key in self.order_cache:","+            return self.order_cache[key]","+        result = self.svc._order(ecosystem, text) if self.svc is not None \\","+            else version_order(ecosystem, text)","+        self.order_cache[key] = result","         return result"," ","-    def oldest_closer(self, package, running_text, advisory_id):",
       "-        key = (package, running_text, advisory_id)","+    def oldest_closer(self, ecosystem, package, running_text, advisory_id):","+        key = (ecosystem, package, running_text, advisory_id)","         if key in self.closer_cache:","             return self.closer_cache[key]","-        running = self.parsed(running_text)","-        if running is None:","+        svc = self.svc","+        running_order = self.order(ecosystem, running_text)","+        if running_order is None:",
       "             self.closer_cache[key] = None","             return None","-        ranges = self.svc.ranges_parsed[advisory_id]","+        ranges = svc.ranges_parsed[advisory_id]","         result = None","-        for version_tuple, version_text in self.svc.versions_sorted.get(package, ()):","-            if version_tuple > running and not in_ranges(version_tuple, ranges):","-                result = version_text","+        for order_value, entry in svc.releases_sorted.get((ecosystem, package), ()):","+            if order_value <= running_order:",
-      "+                continue","+            if entry[\"yanked_day\"] is not None:","+                continue","+            if not in_ranges(order_value, ranges):","+                result = entry[\"version\"]","                 break",
+      "+                continue","+            if entry[\"yanked_day\"] is not None:","+                continue","+            if not in_ranges(order_value, ranges):","+                result = entry[\"version\"]","                 break"
     ]],
     [56,71,[
       " ","-def _advisory_view(advisory):","-    return {","-        \"advisory_id\": advisory[\"advisory_id\"],","-        \"package\": advisory[\"package\"],","-        \"ranges\": [{\"introduced\": r[\"introduced\"], \"fixed\": r[\"fixed\"]}","-                   for r in advisory[\"ranges\"]],","-        \"severity\": advisory[\"severity\"],","-        \"likelihood\": advisory[\"likelihood\"],","-        \"published_day\": advisory[\"published_day\"],",
-      "-        \"exploited_day\": advisory[\"exploited_day\"],","-    }","-","-"," def _scan_summary(svc):",
+      "-        \"exploited_day\": advisory[\"exploited_day\"],","-    }","-","-"," def _scan_summary(svc):"
     ]],
     [164,166,[
-      " def build_snapshot(svc, day, slots):","-    \"\"\"Deep-copied JSON-serialisable snapshot handed to the policy module.","-","-    Includes the full histories of releases, advisories, changes and plans and bounded","-    summaries for scans and exposure lifetimes, matching the Optimizer's CONTRACT.","-    \"\"\"","+    \"\"\"Fresh JSON-serialisable snapshot handed to the stage-2 policy module.\"\"\"","+    frozen = svc.frozen_set(day)","     deployments = []",
+      " def build_snapshot(svc, day, slots):","-    \"\"\"Deep-copied JSON-serialisable snapshot handed to the policy module.","-","-    Includes the full histories of releases, advisories, changes and plans and bounded","-    summaries for scans and exposure lifetimes, matching the Optimizer's CONTRACT.","-    \"\"\"","+    \"\"\"Fresh JSON-serialisable snapshot handed to the stage-2 policy module.\"\"\"","+    frozen = svc.frozen_set(day)","     deployments = []"
     ]],
     [172,171,[
-      "         dep = svc.deployments[dep_id]","+        packages = []","+        for key in sorted(dep[\"packages\"], key=lambda k: (k[0], k[1])):","+            packages.append({\"ecosystem\": key[0], \"package\": key[1],","+                             \"version\": dep[\"packages\"][key]})","         deployments.append({",
+      "         dep = svc.deployments[dep_id]","+        packages = []","+        for key in sorted(dep[\"packages\"], key=lambda k: (k[0], k[1])):","+            packages.append({\"ecosystem\": key[0], \"package\": key[1],","+                             \"version\": dep[\"packages\"][key]})","         deployments.append({"
     ]],
     [177,180,[
       "             \"windows\": list(dep[\"windows\"]),","-            \"packages\": [{\"package\": p, \"version\": dep[\"packages\"][p]}","-                         for p in sorted(dep[\"packages\"])],","+            \"packages\": packages,","             \"last_scan_day\": dep[\"last_scan_day\"],","+            \"frozen\": dep_id in frozen,","+        })","+    releases = []","+    for entry in svc.releases:","+        releases.append({",
       "+            \"ecosystem\": entry[\"ecosystem\"],","+            \"package\": entry[\"package\"],","+            \"version\": entry[\"version\"],","+            \"day\": entry[\"day\"],","+            \"yanked\": entry[\"yanked_day\"] is not None,","+            \"yanked_day\": entry[\"yanked_day\"],","         })","-    releases = [{\"package\": row[\"package\"], \"version\": row[\"version\"], \"day\": row[\"day\"]}","-                for row in svc.releases]","     releases_by_package = {}",
       "-    for row in svc.releases:","-        releases_by_package.setdefault(row[\"package\"], []).append(","-            {\"version\": row[\"version\"], \"day\": row[\"day\"]})","+    for key in sorted(svc.releases_sorted, key=lambda k: (k[0], k[1])):","+        rows = []","+        for _order, entry in svc.releases_sorted[key]:","+            rows.append({\"version\": entry[\"version\"], \"day\": entry[\"day\"],","+                         \"yanked\": entry[\"yanked_day\"] is not None,","+                         \"yanked_day\": entry[\"yanked_day\"]})","+        releases_by_package.setdefault(key[0], {})[key[1]] = rows",
-      "     advisories = [_advisory_view(svc.advisories[a]) for a in sorted(svc.advisories)]",
+      "     advisories = [_advisory_view(svc.advisories[a]) for a in sorted(svc.advisories)]"
     ]],
     [191,206,[
-      "         exp = svc.exposures_open[key]","-        adv = svc.advisories[exp[\"advisory_id\"]]","+        advisory = svc.advisories[exp[\"advisory_id\"]]","         exposures.append({",
+      "         exp = svc.exposures_open[key]","-        adv = svc.advisories[exp[\"advisory_id\"]]","+        advisory = svc.advisories[exp[\"advisory_id\"]]","         exposures.append({"
     ]],
     [195,210,[
-      "             \"advisory_id\": exp[\"advisory_id\"],","+            \"ecosystem\": exp[\"ecosystem\"],","             \"package\": exp[\"package\"],",
+      "             \"advisory_id\": exp[\"advisory_id\"],","+            \"ecosystem\": exp[\"ecosystem\"],","             \"package\": exp[\"package\"],"
     ]],
     [199,215,[
-      "             \"fix_by\": exp[\"fix_by\"],","-            \"exploited\": adv[\"exploited_day\"] is not None,","+            \"exploited\": advisory[\"exploited_day\"] is not None,","             \"overdue\": day > exp[\"fix_by\"],","         })","-    changes = [copy.deepcopy(row) for row in svc.changes]","+    changes = [dict(row) if \"windows\" not in row else","+               {**row, \"windows\": list(row[\"windows\"])} for row in svc.changes]","     plans = [{\"day\": plan[\"day\"], \"slots\": plan[\"slots\"],",
+      "             \"fix_by\": exp[\"fix_by\"],","-            \"exploited\": adv[\"exploited_day\"] is not None,","+            \"exploited\": advisory[\"exploited_day\"] is not None,","             \"overdue\": day > exp[\"fix_by\"],","         })","-    changes = [copy.deepcopy(row) for row in svc.changes]","+    changes = [dict(row) if \"windows\" not in row else","+               {**row, \"windows\": list(row[\"windows\"])} for row in svc.changes]","     plans = [{\"day\": plan[\"day\"], \"slots\": plan[\"slots\"],"
     ]],
     [206,223,[
-      "              for plan in svc.plans_list]","+    freezes = [{\"deployment_id\": row[\"deployment_id\"], \"from\": row[\"from\"],","+                \"until\": row[\"until\"], \"day\": row[\"day\"]} for row in svc.freezes]","+    yanks = [{\"ecosystem\": row[\"ecosystem\"], \"package\": row[\"package\"],","+              \"version\": row[\"version\"], \"day\": row[\"day\"]} for row in svc.yanks]","     return {",
+      "              for plan in svc.plans_list]","+    freezes = [{\"deployment_id\": row[\"deployment_id\"], \"from\": row[\"from\"],","+                \"until\": row[\"until\"], \"day\": row[\"day\"]} for row in svc.freezes]","+    yanks = [{\"ecosystem\": row[\"ecosystem\"], \"package\": row[\"package\"],","+              \"version\": row[\"version\"], \"day\": row[\"day\"]} for row in svc.yanks]","     return {"
     ]],
     [216,237,[
-      "         \"releases_by_package\": releases_by_package,","+        \"yanks\": yanks,","         \"advisories\": advisories,","         \"open_exposures\": exposures,","+        \"freezes\": freezes,","         \"scan_summary\": _scan_summary(svc),",
+      "         \"releases_by_package\": releases_by_package,","+        \"yanks\": yanks,","         \"advisories\": advisories,","         \"open_exposures\": exposures,","+        \"freezes\": freezes,","         \"scan_summary\": _scan_summary(svc),"
     ]],
     [229,252,[
-      "     dep = svc.deployments[exp[\"deployment_id\"]]","-    adv = svc.advisories[exp[\"advisory_id\"]]","-    exploited = adv[\"exploited_day\"] is not None and adv[\"exploited_day\"] <= day","+    advisory = svc.advisories[exp[\"advisory_id\"]]","+    exploited = advisory[\"exploited_day\"] is not None and advisory[\"exploited_day\"] <= day","     overdue = day > exp[\"fix_by\"]","-    return (dep[\"criticality\"] * adv[\"severity\"]","+    return (dep[\"criticality\"] * advisory[\"severity\"]","             * (10 if exploited else 1)",
+      "     dep = svc.deployments[exp[\"deployment_id\"]]","-    adv = svc.advisories[exp[\"advisory_id\"]]","-    exploited = adv[\"exploited_day\"] is not None and adv[\"exploited_day\"] <= day","+    advisory = svc.advisories[exp[\"advisory_id\"]]","+    exploited = advisory[\"exploited_day\"] is not None and advisory[\"exploited_day\"] <= day","     overdue = day > exp[\"fix_by\"]","-    return (dep[\"criticality\"] * adv[\"severity\"]","+    return (dep[\"criticality\"] * advisory[\"severity\"]","             * (10 if exploited else 1)"
     ]],
     [238,261,[
-      " def compute_reference_plan(svc, day, slots, context=None):","-    \"\"\"Starting policy of spec §14.\"\"\"","+    \"\"\"Stage-2 starting policy: stage-1 §14 with ecosystems, shared slots, freezes, yanks.\"\"\"","     if slots <= 0:",
+      " def compute_reference_plan(svc, day, slots, context=None):","-    \"\"\"Starting policy of spec §14.\"\"\"","+    \"\"\"Stage-2 starting policy: stage-1 §14 with ecosystems, shared slots, freezes, yanks.\"\"\"","     if slots <= 0:"
     ]],
     [243,266,[
-      "         context = PlanContext(svc, day)","+    frozen = svc.frozen_set(day)","     weekday = day % 7",
+      "         context = PlanContext(svc, day)","+    frozen = svc.frozen_set(day)","     weekday = day % 7"
     ]],
     [246,270,[
       "     for exp in svc.exposures_open.values():","-        dep = svc.deployments[exp[\"deployment_id\"]]","+        dep_id = exp[\"deployment_id\"]","+        if dep_id in frozen:","+            continue","+        dep = svc.deployments[dep_id]","         if weekday not in dep[\"windows\"]:","             continue","+        ecosystem = exp[\"ecosystem\"]","         package = exp[\"package\"]",
-      "-        closer = context.oldest_closer(package, exp[\"version\"], exp[\"advisory_id\"])","+        closer = context.oldest_closer(ecosystem, package, exp[\"version\"],","+                                       exp[\"advisory_id\"])","         if closer is None:",
+      "-        closer = context.oldest_closer(package, exp[\"version\"], exp[\"advisory_id\"])","+        closer = context.oldest_closer(ecosystem, package, exp[\"version\"],","+                                       exp[\"advisory_id\"])","         if closer is None:"
     ]],
     [254,283,[
       "         weight = _weight(svc, exp, day)","-        candidates.append((-weight, exp[\"deployment_id\"], exp[\"advisory_id\"],","-                           package, closer))","+        candidates.append((-weight, dep_id, exp[\"advisory_id\"], ecosystem, package))","     candidates.sort(key=lambda item: (item[0], item[1], item[2]))","-    planned = set()","+    planned_pairs = set()","+    planned_groups = set()","+    plain_count = 0","     upgrades = []",
@@ -1410,15 +1484,15 @@ const traceHunks={
       "+        package_key = (ecosystem, package)","+        running_text = dep[\"packages\"].get(package_key)","+        if running_text is None:","+            continue","+        running_order = context.order(ecosystem, running_text)","+        if running_order is None:","             continue","-        planned.add(pair)","-        upgrades.append({\"deployment_id\": dep_id, \"package\": package, \"version\": closer})","+        ranges = svc.ranges_parsed[advisory_id]",
       "+        current_cost = plain_count + len(planned_groups)","+        chosen = None","+        for order_value, entry in svc.releases_sorted.get(package_key, ()):","+            if order_value <= running_order:","+                continue","+            if entry[\"yanked_day\"] is not None:","+                continue","+            if in_ranges(order_value, ranges):","+                continue","+            if ecosystem == \"plain\":",
       "+                added = 1","+            else:","+                added = 0 if (ecosystem, package, order_value) in planned_groups else 1","+            if current_cost + added <= slots:","+                chosen = (entry[\"version\"], order_value)","+                break","+        if chosen is None:","+            continue","+        version_text, order_value = chosen","+        planned_pairs.add(pair)",
-      "+        if ecosystem == \"plain\":","+            plain_count += 1","+        else:","+            planned_groups.add((ecosystem, package, order_value))","+        upgrades.append({\"deployment_id\": dep_id, \"ecosystem\": ecosystem,","+                         \"package\": package, \"version\": version_text})","     return upgrades",
+      "+        if ecosystem == \"plain\":","+            plain_count += 1","+        else:","+            planned_groups.add((ecosystem, package, order_value))","+        upgrades.append({\"deployment_id\": dep_id, \"ecosystem\": ecosystem,","+                         \"package\": package, \"version\": version_text})","     return upgrades"
     ]],
     [271,332,[
       " def validate_policy_result(svc, upgrades, day, slots, context=None):","-    \"\"\"Return True when `upgrades` satisfies spec §1 rules 3 and 4 for `day`/`slots`.\"\"\"","+    \"\"\"Return True when `upgrades` satisfies stage-2 rules 3 and 4 for `day`/`slots`.\"\"\"","     if type(upgrades) is not list:","         return False","-    if len(upgrades) > slots:","-        return False","     if context is None:","         context = PlanContext(svc, day)","+    frozen = svc.frozen_set(day)",
-      "     weekday = day % 7","     pairs = set()","+    groups = set()","+    plain_count = 0","     for upgrade in upgrades:",
+      "     weekday = day % 7","     pairs = set()","+    groups = set()","+    plain_count = 0","     for upgrade in upgrades:"
     ]],
     [283,345,[
       "             return False","-        if set(upgrade.keys()) != {\"deployment_id\", \"package\", \"version\"}:","+        if set(upgrade.keys()) != {\"deployment_id\", \"ecosystem\", \"package\", \"version\"}:","             return False","-        if not all(type(upgrade[k]) is str for k in (\"deployment_id\", \"package\", \"version\")):","+        if not all(type(upgrade[k]) is str","+                   for k in (\"deployment_id\", \"ecosystem\", \"package\", \"version\")):","             return False","         dep_id = upgrade[\"deployment_id\"]","+        ecosystem = upgrade[\"ecosystem\"]",
-      "         package = upgrade[\"package\"]","         version_text = upgrade[\"version\"]","+        if ecosystem not in ECOSYSTEM_SET:","+            return False","         dep = svc.deployments.get(dep_id)",
+      "         package = upgrade[\"package\"]","         version_text = upgrade[\"version\"]","+        if ecosystem not in ECOSYSTEM_SET:","+            return False","         dep = svc.deployments.get(dep_id)"
     ]],
     [293,359,[
       "             return False","+        if dep_id in frozen:","+            return False","         if weekday not in dep[\"windows\"]:","             return False","-        running_text = dep[\"packages\"].get(package)","+        package_key = (ecosystem, package)","+        running_text = dep[\"packages\"].get(package_key)","         if running_text is None:","             return False",
@@ -1427,89 +1501,89 @@ const traceHunks={
       "             return False","         pairs.add(pair)","-    if len(upgrades) < slots:","+        if ecosystem == \"plain\":","+            plain_count += 1","+        else:","+            groups.add((ecosystem, package, target_order))","+    cost = plain_count + len(groups)","+    if cost > slots:","+        return False",
       "+    if cost < slots:","         for exp in svc.exposures_open.values():","-            dep = svc.deployments[exp[\"deployment_id\"]]","+            dep_id = exp[\"deployment_id\"]","+            if dep_id in frozen:","+                continue","+            dep = svc.deployments[dep_id]","             if weekday not in dep[\"windows\"]:","                 continue","+            ecosystem = exp[\"ecosystem\"]",
       "             package = exp[\"package\"]","-            if (exp[\"deployment_id\"], package) in pairs:","+            if (dep_id, ecosystem, package) in pairs:","                 continue","-            running_text = dep[\"packages\"].get(package, exp[\"version\"])","-            if context.oldest_closer(package, running_text, exp[\"advisory_id\"]) is not None:","+            package_key = (ecosystem, package)","+            running_text = dep[\"packages\"].get(package_key, exp[\"version\"])","+            if context.oldest_closer(ecosystem, package, running_text,","+                                     exp[\"advisory_id\"]) is not None:",
-      "                 return False",
+      "                 return False"
     ]],
     [339,425,[
-      "                 return","-            spec = importlib.util.spec_from_file_location(\"exposure_policy\", POLICY_PATH)","+            spec = importlib.util.spec_from_file_location(\"exposure_policy_s2\", POLICY_PATH)","             module = importlib.util.module_from_spec(spec)","-            sys.modules[\"exposure_policy\"] = module","+            sys.modules[\"exposure_policy_s2\"] = module","             spec.loader.exec_module(module)",
+      "                 return","-            spec = importlib.util.spec_from_file_location(\"exposure_policy\", POLICY_PATH)","+            spec = importlib.util.spec_from_file_location(\"exposure_policy_s2\", POLICY_PATH)","             module = importlib.util.module_from_spec(spec)","-            sys.modules[\"exposure_policy\"] = module","+            sys.modules[\"exposure_policy_s2\"] = module","             spec.loader.exec_module(module)"
     ]],
     [355,441,[
-      "     def call(self, snapshot):","-        \"\"\"Call the module with a bounded wait.  Returns its result or raises.\"\"\"","         self._load()",
+      "     def call(self, snapshot):","-        \"\"\"Call the module with a bounded wait.  Returns its result or raises.\"\"\"","         self._load()"
     ]],
     [364,449,[
-      "             try:","-                # `snapshot` is a fresh copy owned by this call; the module may keep or","-                # mutate it without touching service state.","                 holder[\"value\"] = function(snapshot)",
-    ]],
+      "             try:","-                # `snapshot` is a fresh copy owned by this call; the module may keep or","-                # mutate it without touching service state.","                 holder[\"value\"] = function(snapshot)"
+    ]]
   ],
   "stage-2/app/server.py":[
     [1,1,[
-      "-\"\"\"HTTP layer for Exposure stage 1 (standard library only).\"\"\"","+\"\"\"HTTP layer for Exposure stage 2 (standard library only).\"\"\""," ",
+      "-\"\"\"HTTP layer for Exposure stage 1 (standard library only).\"\"\"","+\"\"\"HTTP layer for Exposure stage 2 (standard library only).\"\"\""," "
     ]],
     [7,7,[
-      " ","+from .dashboard import DASHBOARD_HTML"," from .state import Service",
+      " ","+from .dashboard import DASHBOARD_HTML"," from .state import Service"
     ]],
     [53,54,[
-      "             raw_body = self.rfile.read(length) if length > 0 else b\"\"","+            if method == \"GET\" and path == \"/dashboard\":","+                self._send_html(200, DASHBOARD_HTML)","+                return","             service = self.server.service","+            if method == \"GET\" and path == \"/dashboard/check\":","+                self._send(200, {\"ok\": service.is_ops_token(self.headers)})","+                return","             status, body = service.handle(method, path, query, self.headers, raw_body)",
+      "             raw_body = self.rfile.read(length) if length > 0 else b\"\"","+            if method == \"GET\" and path == \"/dashboard\":","+                self._send_html(200, DASHBOARD_HTML)","+                return","             service = self.server.service","+            if method == \"GET\" and path == \"/dashboard/check\":","+                self._send(200, {\"ok\": service.is_ops_token(self.headers)})","+                return","             status, body = service.handle(method, path, query, self.headers, raw_body)"
     ]],
     [76,83,[
-      " ","+    def _send_html(self, status, html):","+        data = html.encode(\"utf-8\")","+        self.send_response(status)","+        self.send_header(\"Content-Type\", \"text/html; charset=utf-8\")","+        self.send_header(\"Content-Length\", str(len(data)))","+        self.end_headers()","+        self.wfile.write(data)","+"," ",
-    ]],
+      " ","+    def _send_html(self, status, html):","+        data = html.encode(\"utf-8\")","+        self.send_response(status)","+        self.send_header(\"Content-Type\", \"text/html; charset=utf-8\")","+        self.send_header(\"Content-Length\", str(len(data)))","+        self.end_headers()","+        self.wfile.write(data)","+"," "
+    ]]
   ],
   "stage-2/app/state.py":[
     [1,1,[
-      "-\"\"\"Core state model, validation and request handling for Exposure stage 1.\"\"\"","+\"\"\"Stage-2 state model, validation and request handling for Exposure.\"\"\""," ",
+      "-\"\"\"Core state model, validation and request handling for Exposure stage 1.\"\"\"","+\"\"\"Stage-2 state model, validation and request handling for Exposure.\"\"\""," "
     ]],
     [15,15,[
-      "                             validate_policy_result)","-from .versions import in_ranges, parse_ranges, parse_version","+from .versions import (ECOSYSTEM_SET, in_ranges, parse_ranges, version_order)"," ",
+      "                             validate_policy_result)","-from .versions import in_ranges, parse_ranges, parse_version","+from .versions import (ECOSYSTEM_SET, in_ranges, parse_ranges, version_order)"," "
     ]],
     [21,21,[
-      " STATE_KEYS = (","+    \"accepted_day\", \"teams\", \"feed_token\", \"scanner_token\", \"ops_token\",","+    \"used_tokens\", \"deployments\", \"releases\", \"advisories\", \"scans\", \"changes\",","+    \"token_rotations\", \"yanks\", \"freezes\", \"exposures\", \"plans\", \"idempotency\",","+)","+","+S1_STATE_KEYS = (","     \"accepted_day\", \"teams\", \"feed_token\", \"scanner_token\", \"ops_token\",",
+      " STATE_KEYS = (","+    \"accepted_day\", \"teams\", \"feed_token\", \"scanner_token\", \"ops_token\",","+    \"used_tokens\", \"deployments\", \"releases\", \"advisories\", \"scans\", \"changes\",","+    \"token_rotations\", \"yanks\", \"freezes\", \"exposures\", \"plans\", \"idempotency\",","+)","+","+S1_STATE_KEYS = (","     \"accepted_day\", \"teams\", \"feed_token\", \"scanner_token\", \"ops_token\","
     ]],
     [29,35,[
-      " IDEMPOTENT_ROUTES = {\"tokens\", \"releases\", \"advisories\", \"exploited\", \"scans\",","-                     \"changes\", \"plans\"}","+                     \"changes\", \"plans\", \"yanks\", \"freezes\"}"," ",
+      " IDEMPOTENT_ROUTES = {\"tokens\", \"releases\", \"advisories\", \"exploited\", \"scans\",","-                     \"changes\", \"plans\"}","+                     \"changes\", \"plans\", \"yanks\", \"freezes\"}"," "
     ]],
     [45,51,[
-      "     \"summary\": {\"ops\"},","+    \"yanks\": {\"feed\"},","+    \"freezes\": {\"team\", \"ops\"},"," }",
+      "     \"summary\": {\"ops\"},","+    \"yanks\": {\"feed\"},","+    \"freezes\": {\"team\", \"ops\"},"," }"
     ]],
     [58,66,[
-      "     (\"GET\", \"/summary\"): \"summary\",","+    (\"POST\", \"/yanks\"): \"yanks\",","+    (\"POST\", \"/freezes\"): \"freezes\","," }",
+      "     (\"GET\", \"/summary\"): \"summary\",","+    (\"POST\", \"/yanks\"): \"yanks\",","+    (\"POST\", \"/freezes\"): \"freezes\","," }"
     ]],
     [117,127,[
       " ","-def _check_version(value):","-    if parse_version(value) is None:","+def _check_ecosystem(value):","+    if type(value) is not str or value not in ECOSYSTEM_SET:","+        validation_failed(\"invalid ecosystem\")","+","+","+def _ecosystem_of(obj):","+    if \"ecosystem\" in obj:",
-      "+        _check_ecosystem(obj[\"ecosystem\"])","+        return obj[\"ecosystem\"]","+    return \"plain\"","+","+","+def _check_version(value, ecosystem):","+    if version_order(ecosystem, value) is None:","         validation_failed(\"invalid version\")",
+      "+        _check_ecosystem(obj[\"ecosystem\"])","+        return obj[\"ecosystem\"]","+    return \"plain\"","+","+","+def _check_version(value, ecosystem):","+    if version_order(ecosystem, value) is None:","         validation_failed(\"invalid version\")"
     ]],
     [142,164,[
-      " ","-def _check_ranges(value):","+def _check_ranges(value, ecosystem):","     if type(value) is not list or not (1 <= len(value) <= 10):",
+      " ","-def _check_ranges(value):","+def _check_ranges(value, ecosystem):","     if type(value) is not list or not (1 <= len(value) <= 10):"
     ]],
     [151,173,[
-      "         if intro is not None:","-            _check_version(intro)","+            _check_version(intro, ecosystem)","         if fixed is not None:","-            _check_version(fixed)","+            _check_version(fixed, ecosystem)","         if intro is not None and fixed is not None:","-            if not (parse_version(intro) < parse_version(fixed)):","+            if not (version_order(ecosystem, intro) < version_order(ecosystem, fixed)):","                 validation_failed(\"introduced must be older than fixed\")",
+      "         if intro is not None:","-            _check_version(intro)","+            _check_version(intro, ecosystem)","         if fixed is not None:","-            _check_version(fixed)","+            _check_version(fixed, ecosystem)","         if intro is not None and fixed is not None:","-            if not (parse_version(intro) < parse_version(fixed)):","+            if not (version_order(ecosystem, intro) < version_order(ecosystem, fixed)):","                 validation_failed(\"introduced must be older than fixed\")"
     ]],
     [167,189,[
       "     for item in value:","-        _check_object(item, (\"package\", \"version\"))","+        _check_object(item, (\"package\", \"version\"), (\"ecosystem\",))","+        ecosystem = _ecosystem_of(item)","         _check_package(item[\"package\"])","-        _check_version(item[\"version\"])","-        if item[\"package\"] in seen:","+        _check_version(item[\"version\"], ecosystem)","+        key = (ecosystem, item[\"package\"])","+        if key in seen:",
-      "             validation_failed(\"duplicate package\")","-        seen.add(item[\"package\"])","-        out.append({\"package\": item[\"package\"], \"version\": item[\"version\"]})","+        seen.add(key)","+        out.append({\"ecosystem\": ecosystem, \"package\": item[\"package\"],","+                    \"version\": item[\"version\"]})","     return out",
+      "             validation_failed(\"duplicate package\")","-        seen.add(item[\"package\"])","-        out.append({\"package\": item[\"package\"], \"version\": item[\"version\"]})","+        seen.add(key)","+        out.append({\"ecosystem\": ecosystem, \"package\": item[\"package\"],","+                    \"version\": item[\"version\"]})","     return out"
     ]],
     [184,209,[
-      "     if route == \"releases\":","-        _check_object(body, (\"package\", \"version\", \"day\"))","+        _check_object(body, (\"package\", \"version\", \"day\"), (\"ecosystem\",))","+        ecosystem = _ecosystem_of(body)","         _check_package(body[\"package\"])","-        _check_version(body[\"version\"])","+        _check_version(body[\"version\"], ecosystem)","         _check_day(body[\"day\"])",
+      "     if route == \"releases\":","-        _check_object(body, (\"package\", \"version\", \"day\"))","+        _check_object(body, (\"package\", \"version\", \"day\"), (\"ecosystem\",))","+        ecosystem = _ecosystem_of(body)","         _check_package(body[\"package\"])","-        _check_version(body[\"version\"])","+        _check_version(body[\"version\"], ecosystem)","         _check_day(body[\"day\"])"
     ]],
     [190,216,[
-      "         _check_object(body, (\"advisory_id\", \"package\", \"ranges\", \"severity\",","-                             \"likelihood\", \"day\"))","+                             \"likelihood\", \"day\"), (\"ecosystem\",))","+        ecosystem = _ecosystem_of(body)","         _check_id(body[\"advisory_id\"])","         _check_package(body[\"package\"])","-        _check_ranges(body[\"ranges\"])","+        _check_ranges(body[\"ranges\"], ecosystem)","         _check_int_range(body[\"severity\"], 0, 100)",
+      "         _check_object(body, (\"advisory_id\", \"package\", \"ranges\", \"severity\",","-                             \"likelihood\", \"day\"))","+                             \"likelihood\", \"day\"), (\"ecosystem\",))","+        ecosystem = _ecosystem_of(body)","         _check_id(body[\"advisory_id\"])","         _check_package(body[\"package\"])","-        _check_ranges(body[\"ranges\"])","+        _check_ranges(body[\"ranges\"], ecosystem)","         _check_int_range(body[\"severity\"], 0, 100)"
     ]],
     [230,257,[
       "         _check_int_range(body[\"slots\"], 0, 1000)","+    elif route == \"yanks\":","+        _check_object(body, (\"package\", \"version\", \"day\"), (\"ecosystem\",))","+        ecosystem = _ecosystem_of(body)","+        _check_package(body[\"package\"])","+        _check_version(body[\"version\"], ecosystem)","+        _check_day(body[\"day\"])","+    elif route == \"freezes\":","+        _check_object(body, (\"deployment_id\", \"from\", \"until\", \"day\"))","+        _check_id(body[\"deployment_id\"])",
-      "+        _check_day(body[\"day\"])","+        _check_day(body[\"from\"])","+        _check_day(body[\"until\"])","+        if body[\"from\"] < body[\"day\"] or body[\"until\"] < body[\"from\"]:","+            validation_failed(\"invalid freeze interval\")"," ",
+      "+        _check_day(body[\"day\"])","+        _check_day(body[\"from\"])","+        _check_day(body[\"until\"])","+        if body[\"from\"] < body[\"day\"] or body[\"until\"] < body[\"from\"]:","+            validation_failed(\"invalid freeze interval\")"," "
     ]],
     [253,294,[
-      "     for key, values in parsed.items():","-        if key not in (\"deployment_id\", \"limit\", \"after\"):","+        if key not in (\"deployment_id\", \"limit\", \"after\", \"ecosystem\"):","             validation_failed(\"unknown query parameter\")",
+      "     for key, values in parsed.items():","-        if key not in (\"deployment_id\", \"limit\", \"after\"):","+        if key not in (\"deployment_id\", \"limit\", \"after\", \"ecosystem\"):","             validation_failed(\"unknown query parameter\")"
     ]],
     [275,316,[
-      "         out[\"after\"] = (parts[0], parts[1])","+    if \"ecosystem\" in out:","+        if out[\"ecosystem\"] not in ECOSYSTEM_SET:","+            validation_failed(\"invalid ecosystem\")","     return out",
+      "         out[\"after\"] = (parts[0], parts[1])","+    if \"ecosystem\" in out:","+        if out[\"ecosystem\"] not in ECOSYSTEM_SET:","+            validation_failed(\"invalid ecosystem\")","     return out"
     ]],
     [294,338,[
-      "         \"token_rotations\": [],","+        \"yanks\": [],","+        \"freezes\": [],","         \"exposures\": [],",
+      "         \"token_rotations\": [],","+        \"yanks\": [],","+        \"freezes\": [],","         \"exposures\": [],"
     ]],
     [360,406,[
-      " ","-def validate_state_dict(sd):","-    if type(sd) is not dict:","-        validation_failed(\"invalid state document\")","-    _check_object(sd, STATE_KEYS)","-    accepted_day = sd[\"accepted_day\"]","-    _check_day(accepted_day)","-","+def _validate_teams_and_tokens(sd):","     teams = sd[\"teams\"]",
+      " ","-def validate_state_dict(sd):","-    if type(sd) is not dict:","-        validation_failed(\"invalid state document\")","-    _check_object(sd, STATE_KEYS)","-    accepted_day = sd[\"accepted_day\"]","-    _check_day(accepted_day)","-","+def _validate_teams_and_tokens(sd):","     teams = sd[\"teams\"]"
     ]],
     [390,430,[
-      "         tokens.add(token)","-","     used_tokens = sd[\"used_tokens\"]",
+      "         tokens.add(token)","-","     used_tokens = sd[\"used_tokens\"]"
     ]],
     [402,441,[
       "         validation_failed(\"current tokens missing from used_tokens\")","+    return team_rows, team_ids, feed_token, scanner_token, ops_token, used_set","+","+","+def _validate_rotations(rotations, team_ids):","+    if type(rotations) is not list:","+        validation_failed(\"invalid token_rotations\")","+    rows = []","+    for item in rotations:","+        _check_object(item, (\"token\", \"day\"), (\"role\", \"team_id\"))",
@@ -1518,30 +1592,30 @@ const traceHunks={
       "+def _validate_idempotency(idempotency):","+    if type(idempotency) is not list:","+        validation_failed(\"invalid idempotency\")","+    rows = []","+    seen = set()","+    for item in idempotency:","+        _check_object(item, (\"caller\", \"key\", \"path\", \"body_canon\", \"status\", \"body\"))","+        if type(item[\"caller\"]) is not str or not item[\"caller\"]:","+            validation_failed(\"invalid caller\")","+        if type(item[\"key\"]) is not str or not item[\"key\"]:",
       "+            validation_failed(\"invalid key\")","+        if type(item[\"path\"]) is not str:","+            validation_failed(\"invalid path\")","+        if type(item[\"body_canon\"]) is not str:","+            validation_failed(\"invalid body_canon\")","+        if not _is_int(item[\"status\"]):","+            validation_failed(\"invalid status\")","+        if type(item[\"body\"]) is not dict:","+            validation_failed(\"invalid response body\")","+        key = (item[\"caller\"], item[\"key\"])",
       "+        if key in seen:","+            validation_failed(\"duplicate idempotency record\")","+        seen.add(key)","+        rows.append({\"caller\": item[\"caller\"], \"key\": item[\"key\"],","+                     \"path\": item[\"path\"], \"body_canon\": item[\"body_canon\"],","+                     \"status\": item[\"status\"], \"body\": item[\"body\"]})","+    return rows","+","+","+def validate_state_dict(sd):",
-      "+    \"\"\"Validate and normalize a stage-2 state document.\"\"\"","+    if type(sd) is not dict:","+        validation_failed(\"invalid state document\")","+    _check_object(sd, STATE_KEYS)","+    accepted_day = sd[\"accepted_day\"]","+    _check_day(accepted_day)","+    team_rows, team_ids, feed_token, scanner_token, ops_token, used_set = \\","+        _validate_teams_and_tokens(sd)"," ",
+      "+    \"\"\"Validate and normalize a stage-2 state document.\"\"\"","+    if type(sd) is not dict:","+        validation_failed(\"invalid state document\")","+    _check_object(sd, STATE_KEYS)","+    accepted_day = sd[\"accepted_day\"]","+    _check_day(accepted_day)","+    team_rows, team_ids, feed_token, scanner_token, ops_token, used_set = \\","+        _validate_teams_and_tokens(sd)"," "
     ]],
     [420,526,[
-      "         packages = _check_packages_list(item[\"packages\"])","-        if type(packages) is not list:","-            validation_failed(\"invalid packages\")","-        pkg_names = [p[\"package\"] for p in packages]","-        if pkg_names != sorted(pkg_names):","+        keys = [(p[\"ecosystem\"], p[\"package\"]) for p in packages]","+        if keys != sorted(keys):","             validation_failed(\"packages not sorted\")",
+      "         packages = _check_packages_list(item[\"packages\"])","-        if type(packages) is not list:","-            validation_failed(\"invalid packages\")","-        pkg_names = [p[\"package\"] for p in packages]","-        if pkg_names != sorted(pkg_names):","+        keys = [(p[\"ecosystem\"], p[\"package\"]) for p in packages]","+        if keys != sorted(keys):","             validation_failed(\"packages not sorted\")"
     ]],
     [441,545,[
       "     release_rows = []","-    release_seen = set()","+    release_lookup = {}","     for item in releases:","-        _check_object(item, (\"package\", \"version\", \"day\"))","+        _check_object(item, (\"ecosystem\", \"package\", \"version\", \"day\", \"yanked_day\"))","+        _check_ecosystem(item[\"ecosystem\"])","         _check_package(item[\"package\"])","-        _check_version(item[\"version\"])","+        _check_version(item[\"version\"], item[\"ecosystem\"])",
       "         _check_day(item[\"day\"])","-        key = (item[\"package\"], item[\"version\"])","-        if key in release_seen:","+        yanked_day = item[\"yanked_day\"]","+        if yanked_day is not None:","+            _check_day(yanked_day)","+        order_value = version_order(item[\"ecosystem\"], item[\"version\"])","+        key = (item[\"ecosystem\"], item[\"package\"])","+        lookup = release_lookup.setdefault(key, {})","+        if order_value in lookup:",
-      "             validation_failed(\"duplicate release\")","-        release_seen.add(key)","-        release_rows.append({\"package\": item[\"package\"], \"version\": item[\"version\"],","-                             \"day\": item[\"day\"]})","+        row = {\"ecosystem\": item[\"ecosystem\"], \"package\": item[\"package\"],","+               \"version\": item[\"version\"], \"day\": item[\"day\"],","+               \"yanked_day\": yanked_day}","+        lookup[order_value] = row","+        release_rows.append(row)"," ",
+      "             validation_failed(\"duplicate release\")","-        release_seen.add(key)","-        release_rows.append({\"package\": item[\"package\"], \"version\": item[\"version\"],","-                             \"day\": item[\"day\"]})","+        row = {\"ecosystem\": item[\"ecosystem\"], \"package\": item[\"package\"],","+               \"version\": item[\"version\"], \"day\": item[\"day\"],","+               \"yanked_day\": yanked_day}","+        lookup[order_value] = row","+        release_rows.append(row)"," "
     ]],
     [459,571,[
-      "     advisory_ids = set()","+    advisory_info = {}","     for item in advisories:","-        _check_object(item, (\"advisory_id\", \"package\", \"ranges\", \"severity\",","-                             \"likelihood\", \"published_day\", \"exploited_day\"))","+        _check_object(item, (\"advisory_id\", \"ecosystem\", \"package\", \"ranges\",","+                             \"severity\", \"likelihood\", \"published_day\",","+                             \"exploited_day\"))","         _check_id(item[\"advisory_id\"])",
+      "     advisory_ids = set()","+    advisory_info = {}","     for item in advisories:","-        _check_object(item, (\"advisory_id\", \"package\", \"ranges\", \"severity\",","-                             \"likelihood\", \"published_day\", \"exploited_day\"))","+        _check_object(item, (\"advisory_id\", \"ecosystem\", \"package\", \"ranges\",","+                             \"severity\", \"likelihood\", \"published_day\",","+                             \"exploited_day\"))","         _check_id(item[\"advisory_id\"])"
     ]],
     [466,580,[
-      "         advisory_ids.add(item[\"advisory_id\"])","+        _check_ecosystem(item[\"ecosystem\"])","         _check_package(item[\"package\"])","-        ranges = _check_ranges(item[\"ranges\"])","+        ranges = _check_ranges(item[\"ranges\"], item[\"ecosystem\"])","         _check_int_range(item[\"severity\"], 0, 100)",
+      "         advisory_ids.add(item[\"advisory_id\"])","+        _check_ecosystem(item[\"ecosystem\"])","         _check_package(item[\"package\"])","-        ranges = _check_ranges(item[\"ranges\"])","+        ranges = _check_ranges(item[\"ranges\"], item[\"ecosystem\"])","         _check_int_range(item[\"severity\"], 0, 100)"
     ]],
     [474,589,[
-      "             _check_day(exploited_day)","-        advisory_rows.append({","+        row = {","             \"advisory_id\": item[\"advisory_id\"],","+            \"ecosystem\": item[\"ecosystem\"],","             \"package\": item[\"package\"],",
+      "             _check_day(exploited_day)","-        advisory_rows.append({","+        row = {","             \"advisory_id\": item[\"advisory_id\"],","+            \"ecosystem\": item[\"ecosystem\"],","             \"package\": item[\"package\"],"
     ]],
     [482,598,[
-      "             \"exploited_day\": exploited_day,","-        })","+        }","+        advisory_info[row[\"advisory_id\"]] = (row[\"ecosystem\"], row[\"package\"])","+        advisory_rows.append(row)"," ",
+      "             \"exploited_day\": exploited_day,","-        })","+        }","+        advisory_info[row[\"advisory_id\"]] = (row[\"ecosystem\"], row[\"package\"])","+        advisory_rows.append(row)"," "
     ]],
     [493,611,[
-      "         _check_day(item[\"day\"])","-        scan_rows.append({","-            \"deployment_id\": item[\"deployment_id\"],","-            \"day\": item[\"day\"],","-            \"packages\": _check_packages_list(item[\"packages\"]),","-        })","+        scan_rows.append({\"deployment_id\": item[\"deployment_id\"],","+                          \"day\": item[\"day\"],","+                          \"packages\": _check_packages_list(item[\"packages\"])})"," ",
+      "         _check_day(item[\"day\"])","-        scan_rows.append({","-            \"deployment_id\": item[\"deployment_id\"],","-            \"day\": item[\"day\"],","-            \"packages\": _check_packages_list(item[\"packages\"]),","-        })","+        scan_rows.append({\"deployment_id\": item[\"deployment_id\"],","+                          \"day\": item[\"day\"],","+                          \"packages\": _check_packages_list(item[\"packages\"])})"," "
     ]],
     [519,635,[
       " ","-    rotations = sd[\"token_rotations\"]","-    if type(rotations) is not list:","-        validation_failed(\"invalid token_rotations\")","-    rotation_rows = []","-    for item in rotations:","-        _check_object(item, (\"token\", \"day\"), (\"role\", \"team_id\"))","-        _check_token_value(item[\"token\"])","+    rotation_rows = _validate_rotations(sd[\"token_rotations\"], team_ids)","+",
@@ -1549,32 +1623,32 @@ const traceHunks={
       "-        has_role = \"role\" in item","-        has_team = \"team_id\" in item","-        if has_role == has_team:","-            validation_failed(\"invalid token rotation\")","-        if has_role:","-            if item[\"role\"] not in (\"feed\", \"scanner\"):","-                validation_failed(\"invalid role\")","-            rotation_rows.append({\"role\": item[\"role\"], \"token\": item[\"token\"],","-                                  \"day\": item[\"day\"]})","-        else:",
       "-            _check_id(item[\"team_id\"])","-            if item[\"team_id\"] not in team_ids:","-                validation_failed(\"unknown team in rotation\")","-            rotation_rows.append({\"team_id\": item[\"team_id\"], \"token\": item[\"token\"],","-                                  \"day\": item[\"day\"]})","+        key = (item[\"ecosystem\"], item[\"package\"])","+        order_value = version_order(item[\"ecosystem\"], item[\"version\"])","+        entry = release_lookup.get(key, {}).get(order_value)","+        if entry is None or entry[\"yanked_day\"] is None:","+            validation_failed(\"yank without yanked release\")",
       "+        yank_rows.append({\"ecosystem\": item[\"ecosystem\"], \"package\": item[\"package\"],","+                          \"version\": item[\"version\"], \"day\": item[\"day\"]})","+","+    freezes = sd[\"freezes\"]","+    if type(freezes) is not list:","+        validation_failed(\"invalid freezes\")","+    freeze_rows = []","+    for item in freezes:","+        _check_object(item, (\"deployment_id\", \"from\", \"until\", \"day\"))","+        if type(item[\"deployment_id\"]) is not str or item[\"deployment_id\"] not in dep_ids:",
-      "+            validation_failed(\"unknown deployment in freeze\")","+        _check_day(item[\"day\"])","+        _check_day(item[\"from\"])","+        _check_day(item[\"until\"])","+        if item[\"from\"] < item[\"day\"] or item[\"until\"] < item[\"from\"]:","+            validation_failed(\"invalid freeze interval\")","+        freeze_rows.append({\"deployment_id\": item[\"deployment_id\"],","+                            \"from\": item[\"from\"], \"until\": item[\"until\"],","+                            \"day\": item[\"day\"]})"," ",
+      "+            validation_failed(\"unknown deployment in freeze\")","+        _check_day(item[\"day\"])","+        _check_day(item[\"from\"])","+        _check_day(item[\"until\"])","+        if item[\"from\"] < item[\"day\"] or item[\"until\"] < item[\"from\"]:","+            validation_failed(\"invalid freeze interval\")","+        freeze_rows.append({\"deployment_id\": item[\"deployment_id\"],","+                            \"from\": item[\"from\"], \"until\": item[\"until\"],","+                            \"day\": item[\"day\"]})"," "
     ]],
     [548,677,[
-      "     for item in exposures:","-        _check_object(item, (\"deployment_id\", \"advisory_id\", \"package\", \"version\",","-                             \"opened_day\", \"fix_by\", \"closed_day\"))","+        _check_object(item, (\"deployment_id\", \"advisory_id\", \"ecosystem\", \"package\",","+                             \"version\", \"opened_day\", \"fix_by\", \"closed_day\"))","         if type(item[\"deployment_id\"]) is not str or item[\"deployment_id\"] not in dep_ids:",
+      "     for item in exposures:","-        _check_object(item, (\"deployment_id\", \"advisory_id\", \"package\", \"version\",","-                             \"opened_day\", \"fix_by\", \"closed_day\"))","+        _check_object(item, (\"deployment_id\", \"advisory_id\", \"ecosystem\", \"package\",","+                             \"version\", \"opened_day\", \"fix_by\", \"closed_day\"))","         if type(item[\"deployment_id\"]) is not str or item[\"deployment_id\"] not in dep_ids:"
     ]],
     [555,684,[
-      "             validation_failed(\"unknown advisory in exposure\")","+        _check_ecosystem(item[\"ecosystem\"])","         _check_package(item[\"package\"])","-        _check_version(item[\"version\"])","+        _check_version(item[\"version\"], item[\"ecosystem\"])","         _check_day(item[\"opened_day\"])",
+      "             validation_failed(\"unknown advisory in exposure\")","+        _check_ecosystem(item[\"ecosystem\"])","         _check_package(item[\"package\"])","-        _check_version(item[\"version\"])","+        _check_version(item[\"version\"], item[\"ecosystem\"])","         _check_day(item[\"opened_day\"])"
     ]],
     [562,692,[
-      "             _check_day(closed_day)","+        if (item[\"ecosystem\"], item[\"package\"]) != advisory_info[item[\"advisory_id\"]]:","+            validation_failed(\"exposure package does not match advisory\")","         exposure_rows.append({",
+      "             _check_day(closed_day)","+        if (item[\"ecosystem\"], item[\"package\"]) != advisory_info[item[\"advisory_id\"]]:","+            validation_failed(\"exposure package does not match advisory\")","         exposure_rows.append({"
     ]],
     [565,697,[
-      "             \"advisory_id\": item[\"advisory_id\"],","+            \"ecosystem\": item[\"ecosystem\"],","             \"package\": item[\"package\"],",
+      "             \"advisory_id\": item[\"advisory_id\"],","+            \"ecosystem\": item[\"ecosystem\"],","             \"package\": item[\"package\"],"
     ]],
     [585,718,[
-      "         upgrades = item[\"upgrades\"]","-        if type(upgrades) is not list or len(upgrades) > item[\"slots\"]:","+        if type(upgrades) is not list:","             validation_failed(\"invalid plan upgrades\")",
+      "         upgrades = item[\"upgrades\"]","-        if type(upgrades) is not list or len(upgrades) > item[\"slots\"]:","+        if type(upgrades) is not list:","             validation_failed(\"invalid plan upgrades\")"
     ]],
     [589,722,[
-      "         pairs = set()","+        groups = set()","+        plain_count = 0","         for upgrade in upgrades:","-            _check_object(upgrade, (\"deployment_id\", \"package\", \"version\"))","+            _check_object(upgrade, (\"deployment_id\", \"ecosystem\", \"package\",","+                                    \"version\"))","             if type(upgrade[\"deployment_id\"]) is not str \\",
+      "         pairs = set()","+        groups = set()","+        plain_count = 0","         for upgrade in upgrades:","-            _check_object(upgrade, (\"deployment_id\", \"package\", \"version\"))","+            _check_object(upgrade, (\"deployment_id\", \"ecosystem\", \"package\",","+                                    \"version\"))","             if type(upgrade[\"deployment_id\"]) is not str \\"
     ]],
     [594,730,[
-      "                 validation_failed(\"unknown deployment in plan\")","+            _check_ecosystem(upgrade[\"ecosystem\"])","             _check_package(upgrade[\"package\"])","-            _check_version(upgrade[\"version\"])","-            pair = (upgrade[\"deployment_id\"], upgrade[\"package\"])","+            _check_version(upgrade[\"version\"], upgrade[\"ecosystem\"])","+            pair = (upgrade[\"deployment_id\"], upgrade[\"ecosystem\"], upgrade[\"package\"])","             if pair in pairs:",
+      "                 validation_failed(\"unknown deployment in plan\")","+            _check_ecosystem(upgrade[\"ecosystem\"])","             _check_package(upgrade[\"package\"])","-            _check_version(upgrade[\"version\"])","-            pair = (upgrade[\"deployment_id\"], upgrade[\"package\"])","+            _check_version(upgrade[\"version\"], upgrade[\"ecosystem\"])","+            pair = (upgrade[\"deployment_id\"], upgrade[\"ecosystem\"], upgrade[\"package\"])","             if pair in pairs:"
     ]],
     [600,737,[
       "             pairs.add(pair)","+            key = (upgrade[\"ecosystem\"], upgrade[\"package\"])","+            order_value = version_order(upgrade[\"ecosystem\"], upgrade[\"version\"])","+            if order_value not in release_lookup.get(key, {}):","+                validation_failed(\"plan names unreleased version\")","+            if upgrade[\"ecosystem\"] == \"plain\":","+                plain_count += 1","+            else:","+                groups.add((upgrade[\"ecosystem\"], upgrade[\"package\"], order_value))","             upgrade_rows.append({\"deployment_id\": upgrade[\"deployment_id\"],",
-      "+                                 \"ecosystem\": upgrade[\"ecosystem\"],","                                  \"package\": upgrade[\"package\"],","                                  \"version\": upgrade[\"version\"]})","+        if plain_count + len(groups) > item[\"slots\"]:","+            validation_failed(\"plan exceeds slots\")","         plan_rows.append({\"day\": item[\"day\"], \"slots\": item[\"slots\"],",
+      "+                                 \"ecosystem\": upgrade[\"ecosystem\"],","                                  \"package\": upgrade[\"package\"],","                                  \"version\": upgrade[\"version\"]})","+        if plain_count + len(groups) > item[\"slots\"]:","+            validation_failed(\"plan exceeds slots\")","         plan_rows.append({\"day\": item[\"day\"], \"slots\": item[\"slots\"],"
     ]],
     [606,754,[
       " ","-    idempotency = sd[\"idempotency\"]","-    if type(idempotency) is not list:","-        validation_failed(\"invalid idempotency\")","-    idem_rows = []","-    seen_keys = set()","-    for item in idempotency:","-        _check_object(item, (\"caller\", \"key\", \"path\", \"body_canon\", \"status\", \"body\"))","-        if type(item[\"caller\"]) is not str or not item[\"caller\"]:","-            validation_failed(\"invalid caller\")",
@@ -1602,180 +1676,180 @@ const traceHunks={
       "+    plan_rows = []","+    plan_days = set()","+    for item in sd[\"plans\"]:","+        _check_object(item, (\"day\", \"slots\", \"upgrades\"))","+        _check_day(item[\"day\"])","+        if item[\"day\"] in plan_days:","+            validation_failed(\"duplicate plan day\")","+        plan_days.add(item[\"day\"])","+        _check_int_range(item[\"slots\"], 0, 1000)","+        upgrades = item[\"upgrades\"]",
       "+        if type(upgrades) is not list or len(upgrades) > item[\"slots\"]:","+            validation_failed(\"invalid plan upgrades\")","+        rows = []","+        pairs = set()","+        for upgrade in upgrades:","+            _check_object(upgrade, (\"deployment_id\", \"package\", \"version\"))","+            if type(upgrade[\"deployment_id\"]) is not str \\","+                    or upgrade[\"deployment_id\"] not in dep_ids:","+                validation_failed(\"unknown deployment in plan\")","+            _check_package(upgrade[\"package\"])",
       "+            if version_order(\"plain\", upgrade[\"version\"]) is None:","+                validation_failed(\"invalid version\")","+            pair = (upgrade[\"deployment_id\"], upgrade[\"package\"])","+            if pair in pairs:","+                validation_failed(\"duplicate plan pair\")","+            pairs.add(pair)","+            if (upgrade[\"package\"], version_order(\"plain\", upgrade[\"version\"])) \\","+                    not in release_orders:","+                validation_failed(\"plan names unreleased version\")","+            rows.append({\"deployment_id\": upgrade[\"deployment_id\"],",
-      "+                         \"package\": upgrade[\"package\"],","+                         \"version\": upgrade[\"version\"]})","+        plan_rows.append({\"day\": item[\"day\"], \"slots\": item[\"slots\"],","+                          \"upgrades\": rows})","+","+    idem_rows = _validate_idempotency(sd[\"idempotency\"])","     return {",
+      "+                         \"package\": upgrade[\"package\"],","+                         \"version\": upgrade[\"version\"]})","+        plan_rows.append({\"day\": item[\"day\"], \"slots\": item[\"slots\"],","+                          \"upgrades\": rows})","+","+    idem_rows = _validate_idempotency(sd[\"idempotency\"])","     return {"
     ]],
     [657,997,[
       " ","+def convert_s1_to_s2(s1):","+    payload = copy.deepcopy(s1)","+    for dep in payload[\"deployments\"]:","+        dep[\"packages\"] = [{\"ecosystem\": \"plain\", \"package\": p[\"package\"],","+                            \"version\": p[\"version\"]} for p in dep[\"packages\"]]","+    for release in payload[\"releases\"]:","+        release[\"ecosystem\"] = \"plain\"","+        release[\"yanked_day\"] = None","+    for advisory in payload[\"advisories\"]:",
       "+        advisory[\"ecosystem\"] = \"plain\"","+    for scan in payload[\"scans\"]:","+        scan[\"packages\"] = [{\"ecosystem\": \"plain\", \"package\": p[\"package\"],","+                             \"version\": p[\"version\"]} for p in scan[\"packages\"]]","+    for exposure in payload[\"exposures\"]:","+        exposure[\"ecosystem\"] = \"plain\"","+    for plan in payload[\"plans\"]:","+        plan[\"upgrades\"] = [{\"deployment_id\": u[\"deployment_id\"],","+                             \"ecosystem\": \"plain\", \"package\": u[\"package\"],","+                             \"version\": u[\"version\"]} for u in plan[\"upgrades\"]]",
-      "+    payload[\"yanks\"] = []","+    payload[\"freezes\"] = []","+    return payload","+","+"," def validate_import_document(doc):",
+      "+    payload[\"yanks\"] = []","+    payload[\"freezes\"] = []","+    return payload","+","+"," def validate_import_document(doc):"
     ]],
     [662,1026,[
-      "         validation_failed(\"not an export document\")","-    if doc.get(\"format\") != \"exposure.stage1.export\" or doc.get(\"version\") != 1:","+    version = doc.get(\"version\")","+    if not _is_int(version) or version != 1:","         validation_failed(\"not an export document\")",
+      "         validation_failed(\"not an export document\")","-    if doc.get(\"format\") != \"exposure.stage1.export\" or doc.get(\"version\") != 1:","+    version = doc.get(\"version\")","+    if not _is_int(version) or version != 1:","         validation_failed(\"not an export document\")"
     ]],
     [673,1038,[
-      "         validation_failed(\"checksum mismatch\")","-    return validate_state_dict(state)","+    fmt = doc.get(\"format\")","+    if fmt == \"exposure.stage2.export\":","+        return validate_state_dict(state)","+    if fmt == \"exposure.stage1.export\":","+        s1 = validate_s1_state_dict(state)","+        return validate_state_dict(convert_s1_to_s2(s1))","+    validation_failed(\"not an export document\")"," ",
+      "         validation_failed(\"checksum mismatch\")","-    return validate_state_dict(state)","+    fmt = doc.get(\"format\")","+    if fmt == \"exposure.stage2.export\":","+        return validate_state_dict(state)","+    if fmt == \"exposure.stage1.export\":","+        s1 = validate_s1_state_dict(state)","+        return validate_state_dict(convert_s1_to_s2(s1))","+    validation_failed(\"not an export document\")"," "
     ]],
     [715,1086,[
-      "         self.releases = []","-        self.release_set = set()","-        self.versions_sorted = {}","+        self.releases_sorted = {}","+        self.release_lookup = {}","         self.advisories = {}",
+      "         self.releases = []","-        self.release_set = set()","-        self.versions_sorted = {}","+        self.releases_sorted = {}","+        self.release_lookup = {}","         self.advisories = {}"
     ]],
     [723,1094,[
-      "         self.rotations = []","+        self.yanks = []","+        self.freezes = []","         self.exposures_all = []",
+      "         self.rotations = []","+        self.yanks = []","+        self.freezes = []","         self.exposures_all = []"
     ]],
     [730,1103,[
       "         self._sorted_cache = None","-        self._parsed_cache = {}","-","-    def _parsed(self, text):","-        result = self._parsed_cache.get(text)","-        if result is None:","-            result = parse_version(text)","-            self._parsed_cache[text] = result","+        self._order_cache = {}","+",
-      "+    def _order(self, ecosystem, text):","+        key = (ecosystem, text)","+        if key in self._order_cache:","+            return self._order_cache[key]","+        result = version_order(ecosystem, text)","+        self._order_cache[key] = result","         return result",
+      "+    def _order(self, ecosystem, text):","+        key = (ecosystem, text)","+        if key in self._order_cache:","+            return self._order_cache[key]","+        result = version_order(ecosystem, text)","+        self._order_cache[key] = result","         return result"
     ]],
     [753,1127,[
-      "         for row in sd[\"deployments\"]:","+            packages = {}","+            for p in row[\"packages\"]:","+                packages[(p[\"ecosystem\"], p[\"package\"])] = p[\"version\"]","             self.deployments[row[\"deployment_id\"]] = {",
+      "         for row in sd[\"deployments\"]:","+            packages = {}","+            for p in row[\"packages\"]:","+                packages[(p[\"ecosystem\"], p[\"package\"])] = p[\"version\"]","             self.deployments[row[\"deployment_id\"]] = {"
     ]],
     [758,1135,[
       "                 \"windows\": list(row[\"windows\"]),","-                \"packages\": {p[\"package\"]: p[\"version\"] for p in row[\"packages\"]},","+                \"packages\": packages,","                 \"last_scan_day\": row[\"last_scan_day\"],","             }","-        self.releases = [dict(row) for row in sd[\"releases\"]]","-        self.release_set = set()","-        for row in self.releases:","-            key = (row[\"package\"], row[\"version\"])","-            self.release_set.add(key)",
       "-            self.versions_sorted.setdefault(row[\"package\"], []).append(","-                (parse_version(row[\"version\"]), row[\"version\"]))","-        for package in self.versions_sorted:","-            self.versions_sorted[package].sort(key=lambda pair: pair[0])","+        for row in sd[\"releases\"]:","+            entry = {\"ecosystem\": row[\"ecosystem\"], \"package\": row[\"package\"],","+                     \"version\": row[\"version\"], \"day\": row[\"day\"],","+                     \"yanked_day\": row[\"yanked_day\"]}","+            self.releases.append(entry)","+            order_value = self._order(entry[\"ecosystem\"], entry[\"version\"])",
-      "+            key = (entry[\"ecosystem\"], entry[\"package\"])","+            self.release_lookup.setdefault(key, {})[order_value] = entry","+            bisect.insort(self.releases_sorted.setdefault(key, []),","+                          (order_value, entry))","         for row in sd[\"advisories\"]:",
+      "+            key = (entry[\"ecosystem\"], entry[\"package\"])","+            self.release_lookup.setdefault(key, {})[order_value] = entry","+            bisect.insort(self.releases_sorted.setdefault(key, []),","+                          (order_value, entry))","         for row in sd[\"advisories\"]:"
     ]],
     [773,1151,[
-      "                 \"advisory_id\": row[\"advisory_id\"],","+                \"ecosystem\": row[\"ecosystem\"],","                 \"package\": row[\"package\"],",
+      "                 \"advisory_id\": row[\"advisory_id\"],","+                \"ecosystem\": row[\"ecosystem\"],","                 \"package\": row[\"package\"],"
     ]],
     [782,1161,[
-      "             self.advisories[record[\"advisory_id\"]] = record","-            self.ranges_parsed[record[\"advisory_id\"]] = parse_ranges(record[\"ranges\"])","-            self.advisories_by_pkg.setdefault(record[\"package\"], []).append(","-                record[\"advisory_id\"])","+            self.ranges_parsed[record[\"advisory_id\"]] = parse_ranges(","+                record[\"ranges\"], record[\"ecosystem\"])","+            key = (record[\"ecosystem\"], record[\"package\"])","+            self.advisories_by_pkg.setdefault(key, []).append(record[\"advisory_id\"])","         self.scans = [{\"deployment_id\": row[\"deployment_id\"], \"day\": row[\"day\"],",
+      "             self.advisories[record[\"advisory_id\"]] = record","-            self.ranges_parsed[record[\"advisory_id\"]] = parse_ranges(record[\"ranges\"])","-            self.advisories_by_pkg.setdefault(record[\"package\"], []).append(","-                record[\"advisory_id\"])","+            self.ranges_parsed[record[\"advisory_id\"]] = parse_ranges(","+                record[\"ranges\"], record[\"ecosystem\"])","+            key = (record[\"ecosystem\"], record[\"package\"])","+            self.advisories_by_pkg.setdefault(key, []).append(record[\"advisory_id\"])","         self.scans = [{\"deployment_id\": row[\"deployment_id\"], \"day\": row[\"day\"],"
     ]],
     [797,1177,[
-      "         self.rotations = [dict(row) for row in sd[\"token_rotations\"]]","+        self.yanks = [dict(row) for row in sd[\"yanks\"]]","+        self.freezes = [dict(row) for row in sd[\"freezes\"]]","         for row in sd[\"exposures\"]:",
+      "         self.rotations = [dict(row) for row in sd[\"token_rotations\"]]","+        self.yanks = [dict(row) for row in sd[\"yanks\"]]","+        self.freezes = [dict(row) for row in sd[\"freezes\"]]","         for row in sd[\"exposures\"]:"
     ]],
     [806,1188,[
-      "         for row in sd[\"plans\"]:","-            record = {","-                \"day\": row[\"day\"],","-                \"slots\": row[\"slots\"],","-                \"upgrades\": [dict(u) for u in row[\"upgrades\"]],","-            }","+            record = {\"day\": row[\"day\"], \"slots\": row[\"slots\"],","+                      \"upgrades\": [dict(u) for u in row[\"upgrades\"]]}","             self.plans[record[\"day\"]] = record",
+      "         for row in sd[\"plans\"]:","-            record = {","-                \"day\": row[\"day\"],","-                \"slots\": row[\"slots\"],","-                \"upgrades\": [dict(u) for u in row[\"upgrades\"]],","-            }","+            record = {\"day\": row[\"day\"], \"slots\": row[\"slots\"],","+                      \"upgrades\": [dict(u) for u in row[\"upgrades\"]]}","             self.plans[record[\"day\"]] = record"
     ]],
     [828,1207,[
-      "             dep = self.deployments[dep_id]","+            packages = [{\"ecosystem\": key[0], \"package\": key[1],","+                         \"version\": dep[\"packages\"][key]}","+                        for key in sorted(dep[\"packages\"], key=lambda k: (k[0], k[1]))]","             deployments.append({",
+      "             dep = self.deployments[dep_id]","+            packages = [{\"ecosystem\": key[0], \"package\": key[1],","+                         \"version\": dep[\"packages\"][key]}","+                        for key in sorted(dep[\"packages\"], key=lambda k: (k[0], k[1]))]","             deployments.append({"
     ]],
     [833,1215,[
       "                 \"windows\": list(dep[\"windows\"]),","-                \"packages\": [{\"package\": p, \"version\": dep[\"packages\"][p]}","-                             for p in sorted(dep[\"packages\"])],","+                \"packages\": packages,","                 \"last_scan_day\": dep[\"last_scan_day\"],","             })","-        releases = sorted(","-            [dict(row) for row in self.releases],","-            key=lambda row: (row[\"package\"], parse_version(row[\"version\"]), row[\"day\"]),","-        )",
       "+        releases = []","+        for entry in sorted(self.releases,","+                            key=lambda r: (r[\"ecosystem\"], r[\"package\"],","+                                           self._order(r[\"ecosystem\"], r[\"version\"]),","+                                           r[\"day\"])):","+            releases.append({\"ecosystem\": entry[\"ecosystem\"],","+                             \"package\": entry[\"package\"],","+                             \"version\": entry[\"version\"],","+                             \"day\": entry[\"day\"],","+                             \"yanked_day\": entry[\"yanked_day\"]})",
-      "         advisories = [_advisory_view(self.advisories[aid])",
+      "         advisories = [_advisory_view(self.advisories[aid])"
     ]],
     [844,1231,[
       "         exposures = []","-        for row in sorted(","-                self.exposures_all,","-                key=lambda e: (e[\"deployment_id\"], e[\"advisory_id\"], e[\"opened_day\"],","-                               -1 if e[\"closed_day\"] is None else e[\"closed_day\"])):","+        for row in sorted(self.exposures_all,","+                          key=lambda e: (e[\"deployment_id\"], e[\"advisory_id\"],","+                                         e[\"opened_day\"],","+                                         -1 if e[\"closed_day\"] is None","+                                         else e[\"closed_day\"])):",
-      "             exposures.append({",
+      "             exposures.append({"
     ]],
     [851,1239,[
-      "                 \"advisory_id\": row[\"advisory_id\"],","+                \"ecosystem\": row[\"ecosystem\"],","                 \"package\": row[\"package\"],",
+      "                 \"advisory_id\": row[\"advisory_id\"],","+                \"ecosystem\": row[\"ecosystem\"],","                 \"package\": row[\"package\"],"
     ]],
     [863,1252,[
       "             rec = self.idempotency[(caller, key)]","-            idem.append({","-                \"caller\": caller,","-                \"key\": key,","-                \"path\": rec[\"path\"],","-                \"body_canon\": rec[\"body_canon\"],","-                \"status\": rec[\"status\"],","-                \"body\": copy.deepcopy(rec[\"body\"]),","-            })","+            idem.append({\"caller\": caller, \"key\": key, \"path\": rec[\"path\"],",
-      "+                         \"body_canon\": rec[\"body_canon\"], \"status\": rec[\"status\"],","+                         \"body\": copy.deepcopy(rec[\"body\"])})","         return {",
+      "+                         \"body_canon\": rec[\"body_canon\"], \"status\": rec[\"status\"],","+                         \"body\": copy.deepcopy(rec[\"body\"])})","         return {"
     ]],
     [884,1268,[
-      "             \"token_rotations\": copy.deepcopy(self.rotations),","+            \"yanks\": copy.deepcopy(self.yanks),","+            \"freezes\": copy.deepcopy(self.freezes),","             \"exposures\": exposures,",
+      "             \"token_rotations\": copy.deepcopy(self.rotations),","+            \"yanks\": copy.deepcopy(self.yanks),","+            \"freezes\": copy.deepcopy(self.freezes),","             \"exposures\": exposures,"
     ]],
     [892,1278,[
-      "         checksum = hashlib.sha256(canonical_json(state).encode(\"utf-8\")).hexdigest()","-        return {","-            \"format\": \"exposure.stage1.export\",","-            \"version\": 1,","-            \"state\": state,","-            \"checksum\": checksum,","-        }","+        return {\"format\": \"exposure.stage2.export\", \"version\": 1,","+                \"state\": state, \"checksum\": checksum}"," ",
+      "         checksum = hashlib.sha256(canonical_json(state).encode(\"utf-8\")).hexdigest()","-        return {","-            \"format\": \"exposure.stage1.export\",","-            \"version\": 1,","-            \"state\": state,","-            \"checksum\": checksum,","-        }","+        return {\"format\": \"exposure.stage2.export\", \"version\": 1,","+                \"state\": state, \"checksum\": checksum}"," "
     ]],
     [937,1319,[
-      "             self._add_plan(copy.deepcopy(op[\"plan\"]))","+        elif kind == \"yank\":","+            self._add_yank(copy.deepcopy(op[\"yank\"]))","+        elif kind == \"freeze\":","+            self.freezes.append(copy.deepcopy(op[\"freeze\"]))","         if op[\"day\"] > self.accepted_day:",
+      "             self._add_plan(copy.deepcopy(op[\"plan\"]))","+        elif kind == \"yank\":","+            self._add_yank(copy.deepcopy(op[\"yank\"]))","+        elif kind == \"freeze\":","+            self.freezes.append(copy.deepcopy(op[\"freeze\"]))","         if op[\"day\"] > self.accepted_day:"
     ]],
     [953,1339,[
       "     def _add_release(self, record):","-        self.releases.append({\"package\": record[\"package\"], \"version\": record[\"version\"],","-                              \"day\": record[\"day\"]})","-        self.release_set.add((record[\"package\"], record[\"version\"]))","-        pair = (parse_version(record[\"version\"]), record[\"version\"])","-        version_list = self.versions_sorted.setdefault(record[\"package\"], [])","-        bisect.insort(version_list, pair)","-","-    def _open_exposure(self, dep_id, adv_id, package, version, day, severity):","+        entry = {\"ecosystem\": record[\"ecosystem\"], \"package\": record[\"package\"],",
       "+                 \"version\": record[\"version\"], \"day\": record[\"day\"],","+                 \"yanked_day\": record.get(\"yanked_day\")}","+        self.releases.append(entry)","+        order_value = self._order(entry[\"ecosystem\"], entry[\"version\"])","+        key = (entry[\"ecosystem\"], entry[\"package\"])","+        self.release_lookup.setdefault(key, {})[order_value] = entry","+        bisect.insort(self.releases_sorted.setdefault(key, []), (order_value, entry))","+","+    def _add_yank(self, yank):","+        key = (yank[\"ecosystem\"], yank[\"package\"])",
-      "+        order_value = self._order(yank[\"ecosystem\"], yank[\"version\"])","+        entry = self.release_lookup[key][order_value]","+        entry[\"yanked_day\"] = yank[\"day\"]","+        self.yanks.append({\"ecosystem\": yank[\"ecosystem\"], \"package\": yank[\"package\"],","+                           \"version\": entry[\"version\"], \"day\": yank[\"day\"]})","+","+    def _open_exposure(self, dep_id, adv_id, ecosystem, package, version, day,","+                       severity):","         record = {",
+      "+        order_value = self._order(yank[\"ecosystem\"], yank[\"version\"])","+        entry = self.release_lookup[key][order_value]","+        entry[\"yanked_day\"] = yank[\"day\"]","+        self.yanks.append({\"ecosystem\": yank[\"ecosystem\"], \"package\": yank[\"package\"],","+                           \"version\": entry[\"version\"], \"day\": yank[\"day\"]})","+","+    def _open_exposure(self, dep_id, adv_id, ecosystem, package, version, day,","+                       severity):","         record = {"
     ]],
     [964,1361,[
-      "             \"advisory_id\": adv_id,","+            \"ecosystem\": ecosystem,","             \"package\": package,",
+      "             \"advisory_id\": adv_id,","+            \"ecosystem\": ecosystem,","             \"package\": package,"
     ]],
     [976,1374,[
       "     def _add_advisory(self, advisory):","-        self.advisories[advisory[\"advisory_id\"]] = advisory","-        self.ranges_parsed[advisory[\"advisory_id\"]] = parse_ranges(advisory[\"ranges\"])","-        self.advisories_by_pkg.setdefault(advisory[\"package\"], []).append(","-            advisory[\"advisory_id\"])","-        package = advisory[\"package\"]","-        parsed_ranges = self.ranges_parsed[advisory[\"advisory_id\"]]","+        advisory_id = advisory[\"advisory_id\"]","+        self.advisories[advisory_id] = advisory","+        self.ranges_parsed[advisory_id] = parse_ranges(advisory[\"ranges\"],",
       "+                                                       advisory[\"ecosystem\"])","+        key = (advisory[\"ecosystem\"], advisory[\"package\"])","+        self.advisories_by_pkg.setdefault(key, []).append(advisory_id)","+        parsed_ranges = self.ranges_parsed[advisory_id]","         for dep_id in sorted(self.deployments):","             dep = self.deployments[dep_id]","-            version_text = dep[\"packages\"].get(package)","+            version_text = dep[\"packages\"].get(key)","             if version_text is None:","                 continue",
-      "-            if in_ranges(self._parsed(version_text), parsed_ranges):","-                self._open_exposure(dep_id, advisory[\"advisory_id\"], package,","+            order_value = self._order(key[0], version_text)","+            if in_ranges(order_value, parsed_ranges):","+                self._open_exposure(dep_id, advisory_id, key[0], key[1],","                                     version_text, advisory[\"published_day\"],",
+      "-            if in_ranges(self._parsed(version_text), parsed_ranges):","-                self._open_exposure(dep_id, advisory[\"advisory_id\"], package,","+            order_value = self._order(key[0], version_text)","+            if in_ranges(order_value, parsed_ranges):","+                self._open_exposure(dep_id, advisory_id, key[0], key[1],","                                     version_text, advisory[\"published_day\"],"
     ]],
     [997,1397,[
-      "         for item in packages:","-            new_packages[item[\"package\"]] = item[\"version\"]","-            history_packages.append({\"package\": item[\"package\"], \"version\": item[\"version\"]})","+            key = (item[\"ecosystem\"], item[\"package\"])","+            new_packages[key] = item[\"version\"]","+            history_packages.append({\"ecosystem\": item[\"ecosystem\"],","+                                     \"package\": item[\"package\"],","+                                     \"version\": item[\"version\"]})","         dep[\"packages\"] = new_packages",
+      "         for item in packages:","-            new_packages[item[\"package\"]] = item[\"version\"]","-            history_packages.append({\"package\": item[\"package\"], \"version\": item[\"version\"]})","+            key = (item[\"ecosystem\"], item[\"package\"])","+            new_packages[key] = item[\"version\"]","+            history_packages.append({\"ecosystem\": item[\"ecosystem\"],","+                                     \"package\": item[\"package\"],","+                                     \"version\": item[\"version\"]})","         dep[\"packages\"] = new_packages"
     ]],
     [1004,1407,[
       "         exposed = {}","-        for package, version_text in new_packages.items():","-            parsed = self._parsed(version_text)","-            for adv_id in self.advisories_by_pkg.get(package, ()):","-                if in_ranges(parsed, self.ranges_parsed[adv_id]):","-                    exposed[adv_id] = (package, version_text)","+        for key, version_text in new_packages.items():","+            order_value = self._order(key[0], version_text)","+            for adv_id in self.advisories_by_pkg.get(key, ()):","+                if in_ranges(order_value, self.ranges_parsed[adv_id]):",
-      "+                    exposed[adv_id] = (key[0], key[1], version_text)","         current = self.open_by_dep.get(dep_id)",
+      "+                    exposed[adv_id] = (key[0], key[1], version_text)","         current = self.open_by_dep.get(dep_id)"
     ]],
     [1019,1422,[
-      "                 self.open_by_dep.pop(dep_id, None)","-        for adv_id, (package, version_text) in exposed.items():","+        for adv_id, (ecosystem, package, version_text) in exposed.items():","             key = (dep_id, adv_id)",
+      "                 self.open_by_dep.pop(dep_id, None)","-        for adv_id, (package, version_text) in exposed.items():","+        for adv_id, (ecosystem, package, version_text) in exposed.items():","             key = (dep_id, adv_id)"
     ]],
     [1025,1428,[
-      "             else:","-                self._open_exposure(dep_id, adv_id, package, version_text, day,","+                self._open_exposure(dep_id, adv_id, ecosystem, package,","+                                    version_text, day,","                                     self.advisories[adv_id][\"severity\"])",
+      "             else:","-                self._open_exposure(dep_id, adv_id, package, version_text, day,","+                self._open_exposure(dep_id, adv_id, ecosystem, package,","+                                    version_text, day,","                                     self.advisories[adv_id][\"severity\"])"
     ]],
     [1072,1476,[
-      " ","+    def frozen_set(self, day):","+        frozen = set()","+        for freeze in self.freezes:","+            if freeze[\"from\"] <= day <= freeze[\"until\"]:","+                frozen.add(freeze[\"deployment_id\"])","+        return frozen","+","     # -- views --",
+      " ","+    def frozen_set(self, day):","+        frozen = set()","+        for freeze in self.freezes:","+            if freeze[\"from\"] <= day <= freeze[\"until\"]:","+                frozen.add(freeze[\"deployment_id\"])","+        return frozen","+","     # -- views --"
     ]],
     [1076,1487,[
-      "         dep = self.deployments[dep_id]","+        packages = [{\"ecosystem\": key[0], \"package\": key[1],","+                     \"version\": dep[\"packages\"][key]}","+                    for key in sorted(dep[\"packages\"], key=lambda k: (k[0], k[1]))]","         return {",
+      "         dep = self.deployments[dep_id]","+        packages = [{\"ecosystem\": key[0], \"package\": key[1],","+                     \"version\": dep[\"packages\"][key]}","+                    for key in sorted(dep[\"packages\"], key=lambda k: (k[0], k[1]))]","         return {"
     ]],
     [1081,1495,[
-      "             \"windows\": list(dep[\"windows\"]),","-            \"packages\": [{\"package\": p, \"version\": dep[\"packages\"][p]}","-                         for p in sorted(dep[\"packages\"])],","+            \"packages\": packages,","             \"last_scan_day\": dep[\"last_scan_day\"],",
+      "             \"windows\": list(dep[\"windows\"]),","-            \"packages\": [{\"package\": p, \"version\": dep[\"packages\"][p]}","-                         for p in sorted(dep[\"packages\"])],","+            \"packages\": packages,","             \"last_scan_day\": dep[\"last_scan_day\"],"
     ]],
     [1102,1515,[
-      "                     return [{\"deployment_id\": u[\"deployment_id\"],","+                             \"ecosystem\": u[\"ecosystem\"],","                              \"package\": u[\"package\"],",
+      "                     return [{\"deployment_id\": u[\"deployment_id\"],","+                             \"ecosystem\": u[\"ecosystem\"],","                              \"package\": u[\"package\"],"
     ]],
     [1109,1523,[
       " ","+    @staticmethod","+    def _packages_from_body(package_rows):","+        out = []","+        for item in package_rows:","+            out.append({\"ecosystem\": item.get(\"ecosystem\", \"plain\"),","+                        \"package\": item[\"package\"], \"version\": item[\"version\"]})","+        return out","+","     def _op(self, route, params, body, query, caller):",
-      "         if route == \"releases\":","+            ecosystem = body.get(\"ecosystem\", \"plain\")","             package = body[\"package\"]",
+      "         if route == \"releases\":","+            ecosystem = body.get(\"ecosystem\", \"plain\")","             package = body[\"package\"]"
     ]],
     [1114,1537,[
       "             day = body[\"day\"]","-            if (package, version) in self.release_set:","+            key = (ecosystem, package)","+            order_value = self._order(ecosystem, version)","+            if order_value in self.release_lookup.get(key, {}):","                 raise ApiError(409, \"already_released\", \"release already published\")","-            record = {\"package\": package, \"version\": version, \"day\": day}","+            record = {\"ecosystem\": ecosystem, \"package\": package,","+                      \"version\": version, \"day\": day, \"yanked_day\": None}","             self._add_release(record)",
-      "-            return 201, {\"release\": {\"package\": package, \"version\": version, \"day\": day}}, \\","+            return 201, {\"release\": {\"ecosystem\": ecosystem, \"package\": package,","+                                     \"version\": version, \"day\": day}}, \\","                 {\"kind\": \"release\", \"day\": day, \"release\": record}",
+      "-            return 201, {\"release\": {\"package\": package, \"version\": version, \"day\": day}}, \\","+            return 201, {\"release\": {\"ecosystem\": ecosystem, \"package\": package,","+                                     \"version\": version, \"day\": day}}, \\","                 {\"kind\": \"release\", \"day\": day, \"release\": record}"
     ]],
     [1123,1550,[
-      "             adv_id = body[\"advisory_id\"]","+            ecosystem = body.get(\"ecosystem\", \"plain\")","             day = body[\"day\"]",
+      "             adv_id = body[\"advisory_id\"]","+            ecosystem = body.get(\"ecosystem\", \"plain\")","             day = body[\"day\"]"
     ]],
     [1128,1556,[
-      "                 \"advisory_id\": adv_id,","+                \"ecosystem\": ecosystem,","                 \"package\": body[\"package\"],",
+      "                 \"advisory_id\": adv_id,","+                \"ecosystem\": ecosystem,","                 \"package\": body[\"package\"],"
     ]],
     [1153,1582,[
       "             day = body[\"day\"]","-            packages = body[\"packages\"]","+            packages = self._packages_from_body(body[\"packages\"])","             for item in packages:","-                if (item[\"package\"], item[\"version\"]) not in self.release_set:","+                key = (item[\"ecosystem\"], item[\"package\"])","+                order_value = self._order(item[\"ecosystem\"], item[\"version\"])","+                if order_value not in self.release_lookup.get(key, {}):","                     raise ApiError(409, \"unknown_release\", \"package version not released\")","-            history = [{\"package\": p[\"package\"], \"version\": p[\"version\"]} for p in packages]",
-      "-            self._do_scan(dep_id, day, history)","+            self._do_scan(dep_id, day, packages)","             return 200, {\"deployment\": self._deployment_view(dep_id)}, \\","                 {\"kind\": \"scan\", \"day\": day, \"deployment_id\": dep_id,","-                 \"packages\": copy.deepcopy(history)}","+                 \"packages\": copy.deepcopy(packages)}"," ",
+      "-            self._do_scan(dep_id, day, history)","+            self._do_scan(dep_id, day, packages)","             return 200, {\"deployment\": self._deployment_view(dep_id)}, \\","                 {\"kind\": \"scan\", \"day\": day, \"deployment_id\": dep_id,","-                 \"packages\": copy.deepcopy(history)}","+                 \"packages\": copy.deepcopy(packages)}"," "
     ]],
     [1208,1638,[
       " ","+        if route == \"yanks\":","+            ecosystem = body.get(\"ecosystem\", \"plain\")","+            package = body[\"package\"]","+            day = body[\"day\"]","+            key = (ecosystem, package)","+            order_value = self._order(ecosystem, body[\"version\"])","+            entry = self.release_lookup.get(key, {}).get(order_value)","+            if entry is None:","+                raise ApiError(409, \"unknown_release\", \"package version not released\")",
       "+            if entry[\"yanked_day\"] is not None:","+                raise ApiError(409, \"already_yanked\", \"release already yanked\")","+            yank_record = {\"ecosystem\": ecosystem, \"package\": package,","+                           \"version\": entry[\"version\"], \"day\": day}","+            self._add_yank(yank_record)","+            return 200, {\"yank\": dict(yank_record)}, \\","+                {\"kind\": \"yank\", \"day\": day, \"yank\": copy.deepcopy(yank_record)}","+","+        if route == \"freezes\":","+            dep_id = body[\"deployment_id\"]",
       "+            day = body[\"day\"]","+            dep = self.deployments.get(dep_id)","+            if dep is None:","+                raise ApiError(404, \"not_found\", \"unknown deployment\")","+            if caller[0] == \"team\" and dep[\"team_id\"] != caller[1]:","+                raise ApiError(404, \"not_found\", \"unknown deployment\")","+            freeze_record = {\"deployment_id\": dep_id, \"from\": body[\"from\"],","+                             \"until\": body[\"until\"], \"day\": day}","+            self.freezes.append(copy.deepcopy(freeze_record))","+            return 201, {\"freeze\": dict(freeze_record)}, \\",
-      "+                {\"kind\": \"freeze\", \"day\": day, \"freeze\": copy.deepcopy(freeze_record)}","+","         if route == \"get_deployment\":",
+      "+                {\"kind\": \"freeze\", \"day\": day, \"freeze\": copy.deepcopy(freeze_record)}","+","         if route == \"get_deployment\":"
     ]],
     [1230,1691,[
-      "                 raise ApiError(404, \"not_found\", \"unknown deployment\")","+        eco_filter = query.get(\"ecosystem\")","         limit = query.get(\"limit\", 100)",
+      "                 raise ApiError(404, \"not_found\", \"unknown deployment\")","+        eco_filter = query.get(\"ecosystem\")","         limit = query.get(\"limit\", 100)"
     ]],
     [1245,1707,[
-      "             keys = self._sorted_open_keys()","+        if eco_filter is not None:","+            keys = [key for key in keys","+                    if self.exposures_open[key][\"ecosystem\"] == eco_filter]","         if after is not None:",
+      "             keys = self._sorted_open_keys()","+        if eco_filter is not None:","+            keys = [key for key in keys","+                    if self.exposures_open[key][\"ecosystem\"] == eco_filter]","         if after is not None:"
     ]],
     [1258,1723,[
-      "                 \"advisory_id\": exp[\"advisory_id\"],","+                \"ecosystem\": exp[\"ecosystem\"],","                 \"package\": exp[\"package\"],",
+      "                 \"advisory_id\": exp[\"advisory_id\"],","+                \"ecosystem\": exp[\"ecosystem\"],","                 \"package\": exp[\"package\"],"
     ]],
     [1323,1789,[
-      "                 raise ApiError(403, \"forbidden\", \"caller may not make this call\")","-            # ids in the path","             if \"deployment_id\" in params:",
+      "                 raise ApiError(403, \"forbidden\", \"caller may not make this call\")","-            # ids in the path","             if \"deployment_id\" in params:"
     ]],
     [1333,1798,[
-      "                     raise ApiError(404, \"not_found\", \"unknown advisory\")","-            # body / query validation","             body = None",
+      "                     raise ApiError(404, \"not_found\", \"unknown advisory\")","-            # body / query validation","             body = None"
     ]],
     [1351,1815,[
-      "             caller_id = _caller_str(caller)","-            # repeated key","             if route in IDEMPOTENT_ROUTES:",
+      "             caller_id = _caller_str(caller)","-            # repeated key","             if route in IDEMPOTENT_ROUTES:"
     ]],
     [1365,1828,[
       "                 if route in IDEMPOTENT_ROUTES:","-                    idem = {","-                        \"caller\": caller_id,","-                        \"key\": key,","-                        \"path\": path,","-                        \"body_canon\": canon,","-                        \"status\": exc.status,","-                        \"body\": exc.body(),","-                    }","+                    idem = {\"caller\": caller_id, \"key\": key, \"path\": path,",
-      "+                            \"body_canon\": canon, \"status\": exc.status,","+                            \"body\": exc.body()}","                     self._apply_idem(idem)",
+      "+                            \"body_canon\": canon, \"status\": exc.status,","+                            \"body\": exc.body()}","                     self._apply_idem(idem)"
     ]],
     [1382,1840,[
       "             if route in IDEMPOTENT_ROUTES:","-                idem = {","-                    \"caller\": caller_id,","-                    \"key\": key,","-                    \"path\": path,","-                    \"body_canon\": canon,","-                    \"status\": status,","-                    \"body\": copy.deepcopy(response),","-                }","+                idem = {\"caller\": caller_id, \"key\": key, \"path\": path,",
-      "+                        \"body_canon\": canon, \"status\": status,","+                        \"body\": copy.deepcopy(response)}","                 self._apply_idem(idem)",
+      "+                        \"body_canon\": canon, \"status\": status,","+                        \"body\": copy.deepcopy(response)}","                 self._apply_idem(idem)"
     ]],
     [1401,1854,[
       " ","+    def is_ops_token(self, headers):","+        with self.lock:","+            auth = headers.get(\"Authorization\")","+            if type(auth) is not str:","+                return False","+            parts = auth.split(\" \", 1)","+            if len(parts) != 2 or parts[0].lower() != \"bearer\" or not parts[1]:","+                return False","+            return self.token_to_caller.get(parts[1]) == (\"ops\", None)",
-      "+","     def _authenticate(self, headers):",
-    ]],
+      "+","     def _authenticate(self, headers):"
+    ]]
   ],
   "stage-2/app/versions.py":[
     [1,1,[
-      "-\"\"\"Version helpers for Exposure (spec §3).\"\"\"","+\"\"\"Ecosystem version parsing, ordering and ranges for Exposure stage 2 (spec Versions).\"\"\""," ",
+      "-\"\"\"Version helpers for Exposure (spec §3).\"\"\"","+\"\"\"Ecosystem version parsing, ordering and ranges for Exposure stage 2 (spec Versions).\"\"\""," "
     ]],
     [4,4,[
       " ","-_VERSION_RE = re.compile(r\"(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\")","+ECOSYSTEMS = (\"plain\", \"wren\", \"heron\", \"crane\")","+ECOSYSTEM_SET = set(ECOSYSTEMS)","+MAX_VERSION_LENGTH = 64"," ","+_NUMBER = r\"(?:0|[1-9][0-9]{0,8})\"","+_PLAIN_RE = re.compile(rf\"({_NUMBER})\\.({_NUMBER})\\.({_NUMBER})\")","+_WREN_RE = re.compile(","+    rf\"({_NUMBER})\\.({_NUMBER})\\.({_NUMBER})\"",
       "+    r\"(?:-([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?\"","+    r\"(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?\"","+)","+_HERON_RE = re.compile(","+    rf\"(?:({_NUMBER})!)?\"","+    rf\"({_NUMBER}(?:\\.{_NUMBER}){{0,4}})\"","+    r\"(?:(a|b|rc)(%s)|\\.(post|dev)(%s))?\" % (_NUMBER, _NUMBER)","+)","+_CRANE_RE = re.compile(","+    rf\"(?:({_NUMBER}):)?([0-9][0-9A-Za-z.+~]*)(?:-([0-9A-Za-z.+~]+))?\"",
       "+)","+_NUMBER_RE = re.compile(_NUMBER)","+_DIGIT_RUN_10 = re.compile(r\"[0-9]{10}\")"," ","-def parse_version(text):","-    \"\"\"Return the comparable tuple for a valid version string, else None.\"\"\"","-    if type(text) is not str:","-        return None","-    match = _VERSION_RE.fullmatch(text)","+_HERON_RANK = {\"dev\": 0, \"a\": 1, \"b\": 2, \"rc\": 3, None: 4, \"post\": 5}",
       "+_END = ((0,), 0)","+","+","+def _is_ascii(text):","+    try:","+        text.encode(\"ascii\")","+        return True","+    except (UnicodeEncodeError, AttributeError):","+        return False","+",
-      "+","+def _plain(text):","+    match = _PLAIN_RE.fullmatch(text)","     if match is None:",
+      "+","+def _plain(text):","+    match = _PLAIN_RE.fullmatch(text)","     if match is None:"
     ]],
     [17,45,[
       " ","-def parse_ranges(ranges):","-    \"\"\"Convert raw ranges into (introduced_tuple|None, fixed_tuple|None) pairs.\"\"\"","+def _wren(text):","+    match = _WREN_RE.fullmatch(text)","+    if match is None:","+        return None","+    core = (int(match.group(1)), int(match.group(2)), int(match.group(3)))","+    pre_text = match.group(4)","+    if pre_text is None:",
@@ -1789,36 +1863,36 @@ const traceHunks={
       "+        return None","+    epoch = int(match.group(1)) if match.group(1) is not None else 0","+    upstream = match.group(2)","+    revision = match.group(3) if match.group(3) is not None else \"0\"","+    if _DIGIT_RUN_10.search(upstream) or _DIGIT_RUN_10.search(revision):","+        return None","+    return (epoch, _crane_part(upstream), _crane_part(revision))","+","+","+_ORDERS = {\"plain\": _plain, \"wren\": _wren, \"heron\": _heron, \"crane\": _crane}",
       "+","+","+def version_order(ecosystem, text):","+    \"\"\"Return the comparable order value of `text` in `ecosystem`, or None if invalid.\"\"\"","+    if ecosystem not in ECOSYSTEM_SET:","+        return None","+    if type(text) is not str or len(text) == 0 or len(text) > MAX_VERSION_LENGTH:","+        return None","+    if not _is_ascii(text):","+        return None",
       "+    return _ORDERS[ecosystem](text)","+","+","+def parse_version(text):","+    \"\"\"Backward-compatible plain parser (used by old references).\"\"\"","+    return version_order(\"plain\", text)","+","+","+def parse_ranges(ranges, ecosystem):","+    \"\"\"Convert raw ranges into (introduced_order|None, fixed_order|None) pairs.\"\"\"",
-      "     out = []",
+      "     out = []"
     ]],
     [23,156,[
-      "         fixed = item[\"fixed\"]","-        out.append((parse_version(intro) if intro is not None else None,","-                    parse_version(fixed) if fixed is not None else None))","+        out.append((","+            version_order(ecosystem, intro) if intro is not None else None,","+            version_order(ecosystem, fixed) if fixed is not None else None,","+        ))","     return out",
+      "         fixed = item[\"fixed\"]","-        out.append((parse_version(intro) if intro is not None else None,","-                    parse_version(fixed) if fixed is not None else None))","+        out.append((","+            version_order(ecosystem, intro) if intro is not None else None,","+            version_order(ecosystem, fixed) if fixed is not None else None,","+        ))","     return out"
     ]],
     [28,163,[
-      " ","-def in_range(version_tuple, parsed_range):","+def in_range(order_value, parsed_range):","     intro, fixed = parsed_range","-    if intro is not None and version_tuple < intro:","+    if intro is not None and order_value < intro:","         return False","-    if fixed is not None and version_tuple >= fixed:","+    if fixed is not None and order_value >= fixed:","         return False",
+      " ","-def in_range(version_tuple, parsed_range):","+def in_range(order_value, parsed_range):","     intro, fixed = parsed_range","-    if intro is not None and version_tuple < intro:","+    if intro is not None and order_value < intro:","         return False","-    if fixed is not None and version_tuple >= fixed:","+    if fixed is not None and order_value >= fixed:","         return False"
     ]],
     [37,172,[
-      " ","-def in_ranges(version_tuple, parsed_ranges):","+def in_ranges(order_value, parsed_ranges):","     for parsed in parsed_ranges:","-        if in_range(version_tuple, parsed):","+        if in_range(order_value, parsed):","             return True",
-    ]],
+      " ","-def in_ranges(version_tuple, parsed_ranges):","+def in_ranges(order_value, parsed_ranges):","     for parsed in parsed_ranges:","-        if in_range(version_tuple, parsed):","+        if in_range(order_value, parsed):","             return True"
+    ]]
   ],
   "stage-2/selftest.py":[
     [1,1,[
-      " #!/usr/bin/env python3","-‹masked›","+‹masked›"," ","+import hashlib"," import http.client",
+      " #!/usr/bin/env python3","-‹masked›","+‹masked›"," ","+import hashlib"," import http.client"
     ]],
     [15,16,[
-      " from app.state import Service  # noqa: E402","+from app.versions import version_order  # noqa: E402","+","+","+def canonical(value):","+    return json.dumps(value, sort_keys=True, separators=(‹masked›, ‹masked›), ensure_ascii=False)"," ",
+      " from app.state import Service  # noqa: E402","+from app.versions import version_order  # noqa: E402","+","+","+def canonical(value):","+    return json.dumps(value, sort_keys=True, separators=(‹masked›, ‹masked›), ensure_ascii=False)"," "
     ]],
     [39,45,[
-      "         conn.close()","+        text = raw.decode(‹masked›, ‹masked›) if raw else ‹masked›","         parsed = None",
+      "         conn.close()","+        text = raw.decode(‹masked›, ‹masked›) if raw else ‹masked›","         parsed = None"
     ]],
     [42,49,[
-      "             try:","-                parsed = json.loads(raw.decode(‹masked›))","+                parsed = json.loads(text)","             except Exception:","-                parsed = raw.decode(‹masked›, ‹masked›)","+                parsed = text","         return status, parsed",
+      "             try:","-                parsed = json.loads(raw.decode(‹masked›))","+                parsed = json.loads(text)","             except Exception:","-                parsed = raw.decode(‹masked›, ‹masked›)","+                parsed = text","         return status, parsed"
     ]],
     [56,63,[
-      "     def __init__(self, data_dir=None):","-        self.data_dir = data_dir or tempfile.mkdtemp(prefix=‹masked›)","+        self.data_dir = data_dir or tempfile.mkdtemp(prefix=‹masked›)","         self.service = Service(self.data_dir)",
+      "     def __init__(self, data_dir=None):","-        self.data_dir = data_dir or tempfile.mkdtemp(prefix=‹masked›)","+        self.data_dir = data_dir or tempfile.mkdtemp(prefix=‹masked›)","         self.service = Service(self.data_dir)"
     ]],
     [92,99,[
-      "                 {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","-                 ‹masked›: [‹masked›, ‹masked›]},","+                 ‹masked›: [‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›]},","                 {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","                  ‹masked›: [‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›]},","+                {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                 ‹masked›: [‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›]},","             ],",
+      "                 {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","-                 ‹masked›: [‹masked›, ‹masked›]},","+                 ‹masked›: [‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›]},","                 {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","                  ‹masked›: [‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›]},","+                {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                 ‹masked›: [‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›]},","             ],"
     ]],
     [112,121,[
       " ","+def test_versions():","+    # plain","+    check(version_order(‹masked›, ‹masked›) > version_order(‹masked›, ‹masked›), ‹masked›)","+    check(version_order(‹masked›, ‹masked›) is None, ‹masked›)","+    # wren","+    vals = [‹masked›, ‹masked›, ‹masked›,","+            ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›]","+    orders = [version_order(‹masked›, v) for v in vals]","+    check(all(orders[i] < orders[i + ‹masked›] for i in range(len(orders) - ‹masked›)), ‹masked›)",
@@ -1830,7 +1904,7 @@ const traceHunks={
       "+        ‹masked›: [], ‹masked›: [],","+        ‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                       ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                       ‹masked›: ‹masked›, ‹masked›: None}],","+        ‹masked›: [],","+        ‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                         ‹masked›: bcanon, ‹masked›: ‹masked›,","+                         ‹masked›: {‹masked›: {‹masked›: ‹masked›,","+                                              ‹masked›: ‹masked›, ‹masked›: ‹masked›}}}],","+    }",
       "+    doc = {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: state,","+           ‹masked›: hashlib.sha256(canonical(state).encode()).hexdigest()}","+    h = Harness()","+    try:","+        status, _ = h.client.request(‹masked›, ‹masked›, body=doc)","+        check(status == ‹masked›, f\"stage1 import {status}\")","+        c = h.client","+        dep = c.get(‹masked›, ‹masked›)[‹masked›][‹masked›]","+        check(dep[‹masked›] == [{‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                                   ‹masked›: ‹masked›}], f\"converted dep {dep}\")",
       "+        exp = c.get(‹masked›, ‹masked›)[‹masked›][‹masked›][‹masked›]","+        check(exp[‹masked›] == ‹masked› and exp[‹masked›] == ‹masked›, f\"converted exp {exp}\")","+        status, body = c.post(‹masked›, ‹masked›,","+                              {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›},","+                              ‹masked›)","+        check(status == ‹masked› and body == {‹masked›: {‹masked›: ‹masked›,","+                                                     ‹masked›: ‹masked›, ‹masked›: ‹masked›}},","+              f\"stage1 response replay {status} {body}\")","+        status, body = c.post(‹masked›, ‹masked›, {‹masked›: ‹masked›, ‹masked›: ‹masked›}, h.key())","+        check(status == ‹masked› and body[‹masked›][‹masked›] ==",
-      "+              [{‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                ‹masked›: ‹masked›}], f\"plan after stage1 import {body}\")","+    finally:","+        h.close()","+","+"," def run():","+    test_versions()","+    test_stage1_document()","     h = Harness()",
+      "+              [{‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                ‹masked›: ‹masked›}], f\"plan after stage1 import {body}\")","+    finally:","+        h.close()","+","+"," def run():","+    test_versions()","+    test_stage1_document()","     h = Harness()"
     ]],
     [118,224,[
       "         check(c.get(‹masked›)[‹masked›] == ‹masked›, ‹masked›)","-        check(c.get(‹masked›)[‹masked›] == ‹masked›, ‹masked›)","-        check(c.get(‹masked›, ‹masked›)[‹masked›] == ‹masked›, ‹masked›)","-        check(c.get(‹masked›, ‹masked›)[‹masked›] == ‹masked›, ‹masked›)","-        check(c.get(‹masked›, ‹masked›)[‹masked›] == ‹masked›, ‹masked›)","-        check(c.get(‹masked›, ‹masked›)[‹masked›] == ‹masked›, ‹masked›)","-        status, body = c.get(‹masked›, ‹masked›)","-        check(status == ‹masked› and body[‹masked›][‹masked›] is None, ‹masked›)","-        check(body[‹masked›][‹masked›] == [], ‹masked›)","-",
@@ -1874,62 +1948,62 @@ const traceHunks={
       "+        check(st == ‹masked› and b[‹masked›][‹masked›] == ‹masked›","+              and b[‹masked›][‹masked›] == ‹masked›, f\"replay? {st} {b}\")","+        # yanked state persists: plan day 8 cannot pick yanked heron 2.0 (none fit? d1/d2","+        # still run 1.9 as scans not carried out; day 8 windowed) -> 2.1","+        status, body = c.post(‹masked›, ‹masked›, {‹masked›: ‹masked›, ‹masked›: ‹masked›}, h.key())","+        check(status == ‹masked›, f\"plan after restart {status} {body}\")","+        check(all(u[‹masked›] == ‹masked› for u in body[‹masked›][‹masked›]","+                  if u[‹masked›] == ‹masked› and u[‹masked›] == ‹masked›),","+              f\"yank persisted {body}\")","+        # stage2 export/import roundtrip",
       "+        doc = c.get(‹masked›)[‹masked›]","+        check(doc[‹masked›] == ‹masked›, ‹masked›)","         h2 = Harness()","         try:","-            st, _ = h2.client.request(‹masked›, ‹masked›, body=export_after)","-            check(st == ‹masked›, ‹masked›)","-            check(h2.client.get(‹masked›, ‹masked›)[‹masked›] ==","-                  c.get(‹masked›, ‹masked›)[‹masked›], ‹masked›)","-            check(h2.client.get(‹masked›)[‹masked›][‹masked›] ==","-                  export_after[‹masked›], ‹masked›)",
       "+            st, _ = h2.client.request(‹masked›, ‹masked›, body=doc)","+            check(st == ‹masked›, ‹masked›)","+            check(h2.client.get(‹masked›)[‹masked›][‹masked›] == doc[‹masked›],","+                  ‹masked›)","+            st, _ = h2.client.request(‹masked›, ‹masked›, body=doc)","+            check(st == ‹masked›, ‹masked›)","         finally:","             h2.close()","-","-        # reset invalid changes nothing",
-      "-        st, _ = c.request(‹masked›, ‹masked›, body={‹masked›: []})","-        check(st == ‹masked›, ‹masked›)","-        check(c.get(‹masked›, ‹masked›)[‹masked›][‹masked›] == ‹masked›, ‹masked›)","-","+        # invalid import unchanged","+        bad = json.loads(json.dumps(doc))","+        bad[‹masked›][‹masked›] = ‹masked›","+        st, _ = c.request(‹masked›, ‹masked›, body=bad)","+        check(st == ‹masked›, ‹masked›)","         print(‹masked›)",
-    ]],
-  ],
+      "-        st, _ = c.request(‹masked›, ‹masked›, body={‹masked›: []})","-        check(st == ‹masked›, ‹masked›)","-        check(c.get(‹masked›, ‹masked›)[‹masked›][‹masked›] == ‹masked›, ‹masked›)","-","+        # invalid import unchanged","+        bad = json.loads(json.dumps(doc))","+        bad[‹masked›][‹masked›] = ‹masked›","+        st, _ = c.request(‹masked›, ‹masked›, body=bad)","+        check(st == ‹masked›, ‹masked›)","         print(‹masked›)"
+    ]]
+  ]
 },
 "d5d67f766ceedb2a729173728524b1ac20751f63":{
   "stage-2/INTERFACE.md":[
     [38,38,[
-      "   \"releases_by_package\": {","-    \"heron\": {\"libz\": [{\"version\": \"2.0\", \"day\": 0, \"yanked\": false,","-                       \"yanked_day\": null}]}","+    \"heron/libz\": [{\"version\": \"2.0\", \"day\": 0, \"yanked\": false,","+                    \"yanked_day\": null}]","   },",
+      "   \"releases_by_package\": {","-    \"heron\": {\"libz\": [{\"version\": \"2.0\", \"day\": 0, \"yanked\": false,","-                       \"yanked_day\": null}]}","+    \"heron/libz\": [{\"version\": \"2.0\", \"day\": 0, \"yanked\": false,","+                    \"yanked_day\": null}]","   },"
     ]],
     [44,44,[
-      "   ],","+  \"yanked_releases\": [{\"ecosystem\": \"heron\", \"package\": \"libz\", \"version\": \"2.0\"}],","   \"advisories\": [",
+      "   ],","+  \"yanked_releases\": [{\"ecosystem\": \"heron\", \"package\": \"libz\", \"version\": \"2.0\"}],","   \"advisories\": ["
     ]],
     [58,59,[
-      "   ],","+  \"frozen_deployments\": [\"d1\"],","   \"scan_summary\": {\"scan_count\": 3,",
-    ]],
+      "   ],","+  \"frozen_deployments\": [\"d1\"],","   \"scan_summary\": {\"scan_count\": 3,"
+    ]]
   ],
   "stage-2/app/policy_runner.py":[
     [201,201,[
-      "                          \"yanked_day\": entry[\"yanked_day\"]})","-        releases_by_package.setdefault(key[0], {})[key[1]] = rows","+        releases_by_package[f\"{key[0]}/{key[1]}\"] = rows","+    yanked_releases = []","+    for entry in svc.releases:","+        if entry[\"yanked_day\"] is not None:","+            yanked_releases.append({\"ecosystem\": entry[\"ecosystem\"],","+                                    \"package\": entry[\"package\"],","+                                    \"version\": entry[\"version\"]})","     advisories = [_advisory_view(svc.advisories[a]) for a in sorted(svc.advisories)]",
+      "                          \"yanked_day\": entry[\"yanked_day\"]})","-        releases_by_package.setdefault(key[0], {})[key[1]] = rows","+        releases_by_package[f\"{key[0]}/{key[1]}\"] = rows","+    yanked_releases = []","+    for entry in svc.releases:","+        if entry[\"yanked_day\"] is not None:","+            yanked_releases.append({\"ecosystem\": entry[\"ecosystem\"],","+                                    \"package\": entry[\"package\"],","+                                    \"version\": entry[\"version\"]})","     advisories = [_advisory_view(svc.advisories[a]) for a in sorted(svc.advisories)]"
     ]],
     [238,244,[
-      "         \"yanks\": yanks,","+        \"yanked_releases\": yanked_releases,","         \"advisories\": advisories,",
+      "         \"yanks\": yanks,","+        \"yanked_releases\": yanked_releases,","         \"advisories\": advisories,"
     ]],
     [241,248,[
-      "         \"freezes\": freezes,","+        \"frozen_deployments\": sorted(frozen),","         \"scan_summary\": _scan_summary(svc),",
-    ]],
-  ],
+      "         \"freezes\": freezes,","+        \"frozen_deployments\": sorted(frozen),","         \"scan_summary\": _scan_summary(svc),"
+    ]]
+  ]
 },
 "6757a2ed703e259c6a47848d0f8cae8f40c176b4":{
   "factory/ledger-2.md":[
     [26,26,[
       " [redacted · local session diagnostic]","+- Received CONTRACTs: Builder 03:19:22Z, Evaluator 03:20:07Z, Optimizer 03:20:13Z, Verifier 03:25:15Z (all UTC). Optimization box from Optimizer's CONTRACT: 75 min ends 04:35:13Z, +10 min handoff grace 04:45:13Z. — verdicts awaited on the first BUILD.","+- BUILD 93e98d4bdedf1bee4c4467637d6e3ecdc0469c5c posted by Builder 03:31:30Z (reference policy); Builder moved HEAD to d5d67f7 for Optimizer CONTRACT snapshot fields. — `next` = WAIT_VERDICTS."," "," ## Current sha","-none","+93e98d4bdedf1bee4c4467637d6e3ecdc0469c5c"," "," ## Expected next record","-CONTRACT from all four",
-      "+ACCEPT or REJECT from Verifier; PASS or FAIL from Evaluator"," ",
-    ]],
-  ],
+      "+ACCEPT or REJECT from Verifier; PASS or FAIL from Evaluator"," "
+    ]]
+  ]
 },
 "01157b7b00a0c76026250d13c6ab2846a96fb2b3":{
   "factory/ledger-2.md":[
     [29,29,[
-      " ","+- Verifier ACCEPT on 93e98d4b at 03:39:50Z (`Not run: none`). — waiting for Evaluator verdict and Optimizer HANDOFF.","+"," ## Current sha",
+      " ","+- Verifier ACCEPT on 93e98d4b at 03:39:50Z (`Not run: none`). — waiting for Evaluator verdict and Optimizer HANDOFF.","+"," ## Current sha"
     ]],
     [33,35,[
-      " ## Expected next record","-ACCEPT or REJECT from Verifier; PASS or FAIL from Evaluator","+PASS or FAIL from Evaluator; then HANDOFF from Optimizer"," ",
-    ]],
-  ],
+      " ## Expected next record","-ACCEPT or REJECT from Verifier; PASS or FAIL from Evaluator","+PASS or FAIL from Evaluator; then HANDOFF from Optimizer"," "
+    ]]
+  ]
 },
 "ccbe139061bd64aefa0130dc478b4b66bd593f77":{
   "stage-2/policy.py":[
     [1,1,[
       "-\"\"\"Exposure plan decision policy (stage 1).","+\"\"\"Exposure stage-2 plan decision policy."," "," Pure, deterministic, standard-library only.  `build_plan(snapshot)` receives the","-JSON-serialisable snapshot described in stage-1/INTERFACE.md and returns a list of","-upgrades, each {\"deployment_id\", \"package\", \"version\"}, valid under spec §1","-rules 3-4 and §10.","+JSON-serialisable snapshot of stage-2/INTERFACE.md and returns the upgrade list for","+the day's plan, valid under stage 2's rules (ecosystem versions, shared slots for","+non-plain package+version groups, yanked releases, freezes).",
-      " \"\"\"",
+      " \"\"\""
     ]],
     [10,10,[
       " ","+import re"," from functools import lru_cache"," ","-# Value of an exposure over the maintenance cycle plus one day of carry-out/report lag.","-HORIZON_DAYS = 8","-# Sparse-window urgency: multiply a unit's value by 1 + 0.5 * (gap - 1) / 6,","-# kept as an exact integer factor (gap + 11), since 1/12 is common to all units.","-GAP_SCALE_OFFSET = 11","+HORIZON_DAYS = 7",
       "+GAP_OFFSET = 11","+","+_N = r\"(?:0|[1-9][0-9]{0,8})\"","+_PLAIN = re.compile(rf\"({_N})\\.({_N})\\.({_N})\")","+_WREN = re.compile(rf\"({_N})\\.({_N})\\.({_N})(?:-([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?\"","+                   r\"(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?\")","+_HERON = re.compile(rf\"(?:({_N})!)?({_N}(?:\\.{_N}){{0,4}})\"","+                    rf\"(?:(a|b|rc)({_N})|\\.(post|dev)({_N}))?\")","+_CRANE = re.compile(rf\"(?:({_N}):)?([0-9][0-9A-Za-z.+~]*)(?:-([0-9A-Za-z.+~]+))?\")","+_HERON_RANK = {\"dev\": 0, \"a\": 1, \"b\": 2, \"rc\": 3, None: 4, \"post\": 5}",
-      " ",
+      " "
     ]],
     [20,27,[
       " @lru_cache(maxsize=None)","-def _ver(text: str) -> tuple[int, int, int]:","-    parts = text.split(\".\")","-    return int(parts[0]), int(parts[1]), int(parts[2])","+def _order(ecosystem: str, text: str):","+    if ecosystem == \"plain\":","+        found = _PLAIN.fullmatch(text)","+        if not found:","+            raise ValueError(text)","+        return tuple(int(x) for x in found.groups())",
@@ -1939,7 +2013,7 @@ const traceHunks={
       "+            raise ValueError(text)","+        epoch, upstream, revision = found.groups()","+        return int(epoch or 0), _crane_part(upstream), _crane_part(revision or \"0\")","+    raise ValueError(ecosystem)","+","+","+def _char_weight(ch: str) -> int:","+    if ch == \"~\":","+        return -1","+    if ch == \".\":",
       "+        return 300","+    if ch == \"+\":","+        return 301","+    return ord(ch)","+","+","+def _crane_part(text: str):","+    runs = []","+    for letters, digits in re.findall(r\"([^0-9]*)([0-9]*)\", text):","+        if not letters and not digits:",
       "+            continue","+        runs.append((tuple(_char_weight(c) for c in letters) + (0,),","+                     int(digits) if digits else 0))","+    runs.append(((0,), 0))","+    return tuple(runs)"," "," ","-def _inside(v: tuple[int, int, int], ranges) -> bool:","-    for introduced, fixed in ranges:","-        if introduced is not None and v < introduced:",
-      "+def _inside(tv, ranges) -> bool:","+    for intro, fixed in ranges:","+        if intro is not None and tv < intro:","             continue","-        if fixed is not None and v >= fixed:","+        if fixed is not None and tv >= fixed:","             continue",
+      "+def _inside(tv, ranges) -> bool:","+    for intro, fixed in ranges:","+        if intro is not None and tv < intro:","             continue","-        if fixed is not None and v >= fixed:","+        if fixed is not None and tv >= fixed:","             continue"
     ]],
     [37,102,[
       "     if severity >= 90:","-        days = 7","-    elif severity >= 70:","-        days = 30","-    elif severity >= 40:","-        days = 90","-    else:","-        days = 180","-    return opened_day + days","-",
@@ -2012,15 +2086,15 @@ const traceHunks={
       "                 continue","-            advs = advisories.get(package, ())","+            advs = st.advisories_by_key.get(key, ())","             chosen = None","-            for v, version_text in reversed(targets):","-                if all(_inside(cur, adv[\"ranges\"]) or not _inside(v, adv[\"ranges\"])","-                       for adv in advs):","-                    chosen = version_text","+            for tv, text in reversed(cand):","+                if all(_inside(cur_o, adv[\"ranges\"])",
       "+                       or not _inside(tv, adv[\"ranges\"]) for adv in advs):","+                    chosen = (tv, text)","                     break","-            if chosen is not None:","-                picked.append((0, 0, dep_id, package, chosen))","-                used.add((dep_id, package))","+            if chosen is None:","+                continue","+            tv, text = chosen","+            if eco != \"plain\" and key in chosen_groups:",
       "+                gtv, gtext = chosen_groups[key]","+                if gtv > cur_o and all(","+                        _inside(cur_o, adv[\"ranges\"])","+                        or not _inside(gtv, adv[\"ranges\"]) for adv in advs):","+                    chosen_units[(dep_id, key)] = {","+                        \"deployment_id\": dep_id, \"ecosystem\": eco,","+                        \"package\": package, \"version\": gtext}","+                    continue","+            chosen_units[(dep_id, key)] = {","+                \"deployment_id\": dep_id, \"ecosystem\": eco,",
-      "+                \"package\": package, \"version\": text}","+            if eco != \"plain\":","+                chosen_groups[key] = (tv, text)","+            cost += 1"," "," ","-# Name used in the Optimizer's CONTRACT; kept as an alias for callers that chose it."," plan_upgrades = build_plan",
-    ]],
+      "+                \"package\": package, \"version\": text}","+            if eco != \"plain\":","+                chosen_groups[key] = (tv, text)","+            cost += 1"," "," ","-# Name used in the Optimizer's CONTRACT; kept as an alias for callers that chose it."," plan_upgrades = build_plan"
+    ]]
   ],
   "stage-2/test_policy_interface.py":[
     [1,1,[
-      " #!/usr/bin/env python3","-‹masked›","+‹masked›"," "," ‹masked›","-‹masked›","+‹masked›"," ‹masked›",
+      " #!/usr/bin/env python3","-‹masked›","+‹masked›"," "," ‹masked›","-‹masked›","+‹masked›"," ‹masked›"
     ]],
     [13,13,[
-      " import random","+import re"," import sys",
+      " import random","+import re"," import sys"
     ]],
     [22,23,[
       " ","+# Independent stage-2 version order used only by these tests.","+_N = ‹masked›","+_PLAIN_RE = re.compile(rf\"({_N})\\.({_N})\\.({_N})\")","+_WREN_RE = re.compile(rf\"({_N})\\.({_N})\\.({_N})(?:-([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?\"","+                      ‹masked›)","+_HERON_RE = re.compile(rf\"(?:({_N})!)?({_N}(?:\\.{_N}){{0,4}})\"","+                       rf\"(?:(a|b|rc)({_N})|\\.(post|dev)({_N}))?\")","+_CRANE_RE = re.compile(rf\"(?:({_N}):)?([0-9][0-9A-Za-z.+~]*)(?:-([0-9A-Za-z.+~]+))?\")"," ",
@@ -2031,7 +2105,7 @@ const traceHunks={
       "+                ids.append((‹masked›, int(ident)))","+            else:","+                ids.append((‹masked›, ident))","+        return core, ‹masked›, tuple(ids)","+    if eco == ‹masked›:","+        m = _HERON_RE.fullmatch(text)","+        assert m, text","+        epoch, rel, pre, pre_n, other, other_n = m.groups()","+        nums = [int(x) for x in rel.split(‹masked›)]","+        while nums and nums[-‹masked›] == ‹masked›:",
       "+            nums.pop()","+        kind, num = (pre, pre_n) if pre else (other, other_n)","+        rank = {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›, None: ‹masked›, ‹masked›: ‹masked›}[kind]","+        return int(epoch or ‹masked›), tuple(nums), rank, int(num or ‹masked›)","+    if eco == ‹masked›:","+        m = _CRANE_RE.fullmatch(text)","+        assert m and not re.search(‹masked›, text), text","+        epoch, up, rev = m.groups()","+        return int(epoch or ‹masked›), _crane_part(up), _crane_part(rev or ‹masked›)","+    raise AssertionError(eco)",
       "+","+","+def same_version(eco, a, b):","+    return vorder(eco, a) == vorder(eco, b)","+","+","+def inside(eco, v, ranges):","+    at = vorder(eco, v)","+    for r in ranges:","+        intro, fixed = r.get(‹masked›), r.get(‹masked›)",
-      "+        if (intro is None or at >= vorder(eco, intro)) and \\","+                (fixed is None or at < vorder(eco, fixed)):","+            return True","     return False",
+      "+        if (intro is None or at >= vorder(eco, intro)) and \\","+                (fixed is None or at < vorder(eco, fixed)):","+            return True","     return False"
     ]],
     [39,97,[
       " ","-def dep(dep_id, criticality=‹masked›, windows=(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›), packages=()):","+def dep(dep_id, packages, criticality=‹masked›, windows=(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›),","+        frozen=False):","     return {‹masked›: dep_id, ‹masked›: ‹masked›, ‹masked›: criticality,","             ‹masked›: list(windows),","-            ‹masked›: [{‹masked›: p, ‹masked›: v} for p, v in packages],","-            ‹masked›: ‹masked›}","+            ‹masked›: [{‹masked›: e, ‹masked›: p, ‹masked›: v}","+                         for e, p, v in packages],",
@@ -2041,7 +2115,7 @@ const traceHunks={
       " ","-def base_snapshot(**overrides):","+","+def base_plain_snapshot(**overrides):","     snap = {","-        ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","-        ‹masked›: [dep(‹masked›, packages=[(‹masked›, ‹masked›)])],","-        ‹masked›: {‹masked›: [‹masked›, ‹masked›]},","-        ‹masked›: [adv(‹masked›, ‹masked›, [{‹masked›: ‹masked›,","-                                          ‹masked›: ‹masked›}], severity=‹masked›)],",
       "-        ‹masked›: [exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, fix_by=‹masked›)],","+        ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+        ‹masked›: [‹masked›],","+        ‹masked›: [dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)])],","+        ‹masked›: [rel(‹masked›, ‹masked›, ‹masked›, ‹masked›),","+                     rel(‹masked›, ‹masked›, ‹masked›, ‹masked›)],","+        ‹masked›: {‹masked›: {‹masked›: [","+            {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: False, ‹masked›: None},","+            {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: False, ‹masked›: None}]}},","+        ‹masked›: [], ‹masked›: [],",
       "+        ‹masked›: [adv(‹masked›, ‹masked›, ‹masked›,","+                           [{‹masked›: ‹masked›, ‹masked›: ‹masked›}], severity=‹masked›)],","+        ‹masked›: [exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, fix_by=‹masked›)],","+        ‹masked›: {‹masked›: ‹masked›, ‹masked›: {}},","+        ‹masked›: [], ‹masked›: {‹masked›: ‹masked›, ‹masked›: None,","+                                          ‹masked›: {}},","+        ‹masked›: [], ‹masked›: {‹masked›: ‹masked›, ‹masked›: [], ‹masked›: {},","+                                      ‹masked›: {},","+                                      ‹masked›: {}},","+        ‹masked›: {‹masked›: ‹masked›, ‹masked›: ‹masked›,",
-      "+                             ‹masked›: {‹masked›: ‹masked›}, ‹masked›: {},","+                             ‹masked›: {}},","     }",
+      "+                             ‹masked›: {‹masked›: ‹masked›}, ‹masked›: {},","+                             ‹masked›: {}},","     }"
     ]],
     [73,153,[
       " ","+def snapshot_releases(snap):","+    ‹masked›","+    out = {}","+    raw = snap.get(‹masked›)","+    yanked_markers = {}","+","+    def add(eco, pkg, version, yanked=False):","+        key = (eco, pkg)","+        out.setdefault(key, [])",
@@ -2051,7 +2125,7 @@ const traceHunks={
       "+                                    add(eco, package, r[‹masked›],","+                                        bool(r.get(‹masked›)) or","+                                        r.get(‹masked›) is not None)","+                                else:","+                                    add(eco, package, r)","+                    else:","+                        for package, vals in rows.items():","+                            for r in vals:","+                                if isinstance(r, dict):","+                                    add(k, package, r[‹masked›],",
       "+                                        bool(r.get(‹masked›)) or","+                                        r.get(‹masked›) is not None)","+                                else:","+                                    add(k, package, r)","+    assert isinstance(raw, (list, dict, type(None))), type(raw)","+    if isinstance(raw, dict):","+        for package, vals in raw.items():","+            for v in vals:","+                add(‹masked›, package, v if isinstance(v, str) else v[‹masked›])","+    for y in snap.get(‹masked›) or ():",
       "+        yanked_markers.setdefault((y.get(‹masked›, ‹masked›), y[‹masked›]),","+                                  []).append(y[‹masked›])","+    for y in snap.get(‹masked›) or ():","+        yanked_markers.setdefault((y.get(‹masked›, ‹masked›), y[‹masked›]),","+                                  []).append(y[‹masked›])","+    targets = {}","+    for (eco, pkg), vals in out.items():","+        targets[(eco, pkg)] = sorted(","+            [v for v in vals if not any(same_version(eco, v, y)","+                                        for y in yanked_markers.get((eco, pkg), ()))],",
-      "+            key=lambda v: vorder(eco, v))","+    return targets","+","+"," def check_plan(snap, plan):","-    ‹masked›","     assert isinstance(plan, list), ‹masked›",
+      "+            key=lambda v: vorder(eco, v))","+    return targets","+","+"," def check_plan(snap, plan):","-    ‹masked›","     assert isinstance(plan, list), ‹masked›"
     ]],
     [78,230,[
       "     deps = {d[‹masked›]: d for d in snap[‹masked›]}","-    rel = {}","-    raw = snap.get(‹masked›)","-    if isinstance(raw, dict):","-        for p, vs in raw.items():","-            rel[p] = [v if isinstance(v, str) else v[‹masked›] for v in vs]","-    elif isinstance(raw, list):","-        for r in raw:","-            rel.setdefault(r[‹masked›], []).append(r[‹masked›])","-    else:",
@@ -2064,48 +2138,48 @@ const traceHunks={
       "+            f\"target not a non-yanked release: {u}\"","+        assert vorder(eco, version) > vorder(eco, running), ‹masked›","+        pair = (dep_id, eco, pkg)","+        assert pair not in pairs, ‹masked›","         pairs.add(pair)","-    if len(plan) < slots:","-        # Rule 4: no further legal upgrade closing an open exposure may remain.","-        for e in snap.get(‹masked›, []):","-            d = deps[e[‹masked›]]","-            if day % ‹masked› not in d[‹masked›]:",
       "+    groups = {(u[‹masked›], u[‹masked›], vorder(u[‹masked›], u[‹masked›]))","+              for u in plan if u[‹masked›] != ‹masked›}","+    cost = len(groups) + sum(‹masked› for u in plan if u[‹masked›] == ‹masked›)","+    assert cost <= slots, f\"slot cost {cost} > {slots}\"","+    if cost < slots:","+        done = {(u[‹masked›], u[‹masked›], u[‹masked›]) for u in plan}","+        for e in snap.get(‹masked›) or ():","+            dep_id = e[‹masked›]","+            d = deps[dep_id]","+            if frozen_at(dep_id) or day % ‹masked› not in d[‹masked›]:",
       "                 continue","-            if (e[‹masked›], e[‹masked›]) in pairs:","+            eco, pkg = e.get(‹masked›, ‹masked›), e[‹masked›]","+            if (dep_id, eco, pkg) in done:","                 continue","-            running = {p[‹masked›]: p[‹masked›] for p in d[‹masked›]}.get(","-                e[‹masked›], e[‹masked›])","-            ranges = advs[e[‹masked›]][‹masked›]","-            closers = [v for v in rel.get(e[‹masked›], [])","-                       if version(v) > version(running) and not inside(version(v), ranges)]",
-      "-            assert not closers, f\"rule 4 violated for {e[‹masked›]}/{e[‹masked›]}\"","+            running = {(p.get(‹masked›, ‹masked›), p[‹masked›]): p[‹masked›]","+                       for p in d[‹masked›]}.get((eco, pkg), e[‹masked›])","+            a = advs[e[‹masked›]]","+            closers = [v for v in targets.get((eco, pkg), ())","+                       if vorder(eco, v) > vorder(eco, running)","+                       and not inside(eco, v, a[‹masked›])]","+            assert not closers, f\"rule 4: {dep_id}/{eco}/pkg/{e[‹masked›]} closable\"","+    return cost"," ",
+      "-            assert not closers, f\"rule 4 violated for {e[‹masked›]}/{e[‹masked›]}\"","+            running = {(p.get(‹masked›, ‹masked›), p[‹masked›]): p[‹masked›]","+                       for p in d[‹masked›]}.get((eco, pkg), e[‹masked›])","+            a = advs[e[‹masked›]]","+            closers = [v for v in targets.get((eco, pkg), ())","+                       if vorder(eco, v) > vorder(eco, running)","+                       and not inside(eco, v, a[‹masked›])]","+            assert not closers, f\"rule 4: {dep_id}/{eco}/pkg/{e[‹masked›]} closable\"","+    return cost"," "
     ]],
     [136,314,[
-      "     assert callable(POLICY.build_plan)","+    assert callable(POLICY.plan_upgrades)","     assert POLICY.plan_upgrades is POLICY.build_plan",
+      "     assert callable(POLICY.build_plan)","+    assert callable(POLICY.plan_upgrades)","     assert POLICY.plan_upgrades is POLICY.build_plan"
     ]],
     [141,320,[
-      " def test_empty_and_zero_slots():","-    snap = {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: [], ‹masked›: {},","-            ‹masked›: [], ‹masked›: []}","-    assert POLICY.build_plan(snap) == []","-    snap = base_snapshot(slots=‹masked›)","+    assert POLICY.build_plan({‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: [],","+                              ‹masked›: []}) == []","+    snap = base_plain_snapshot(slots=‹masked›)","     assert POLICY.build_plan(snap) == []",
+      " def test_empty_and_zero_slots():","-    snap = {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: [], ‹masked›: {},","-            ‹masked›: [], ‹masked›: []}","-    assert POLICY.build_plan(snap) == []","-    snap = base_snapshot(slots=‹masked›)","+    assert POLICY.build_plan({‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: [],","+                              ‹masked›: []}) == []","+    snap = base_plain_snapshot(slots=‹masked›)","     assert POLICY.build_plan(snap) == []"
     ]],
     [149,327,[
-      " @test","-def test_basic_closing_upgrade():","-    snap = base_snapshot()","+def test_basic_plain_upgrade_shape():","+    snap = base_plain_snapshot()","     plan = POLICY.build_plan(snap)","-    assert plan == [{‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›}]","+    assert plan == [{‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                     ‹masked›: ‹masked›, ‹masked›: ‹masked›}], plan","     check_plan(snap, plan)",
+      " @test","-def test_basic_closing_upgrade():","-    snap = base_snapshot()","+def test_basic_plain_upgrade_shape():","+    snap = base_plain_snapshot()","     plan = POLICY.build_plan(snap)","-    assert plan == [{‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›}]","+    assert plan == [{‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                     ‹masked›: ‹masked›, ‹masked›: ‹masked›}], plan","     check_plan(snap, plan)"
     ]],
     [157,336,[
       " @test","-def test_window_gate():","-    snap = base_snapshot(day=‹masked›, highest_day=‹masked›,","-                         deployments=[dep(‹masked›, windows=[‹masked›], packages=[(‹masked›, ‹masked›)])])","+def test_shared_nonplain_slot_one_slot_for_many_deployments():","+    snap = {","+        ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+        ‹masked›: [","+            dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)]),","+            dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)]),",
       "+        ],","+        ‹masked›: [rel(‹masked›, ‹masked›, ‹masked›), rel(‹masked›, ‹masked›, ‹masked›),","+                     rel(‹masked›, ‹masked›, ‹masked›)],","+        ‹masked›: [adv(‹masked›, ‹masked›, ‹masked›,","+                           [{‹masked›: ‹masked›, ‹masked›: ‹masked›}], severity=‹masked›)],","+        ‹masked›: [","+            exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, fix_by=‹masked›),","+            exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, fix_by=‹masked›),","+        ],","+    }",
-      "     plan = POLICY.build_plan(snap)","-    assert plan == []","-    check_plan(snap, plan)","+    assert len(plan) == ‹masked›, plan","+    assert {(u[‹masked›], u[‹masked›]) for u in plan} == {","+        (‹masked›, ‹masked›), (‹masked›, ‹masked›)}, plan","+    assert {u[‹masked›] for u in plan} == {‹masked›}","+    assert check_plan(snap, plan) == ‹masked›"," ",
+      "     plan = POLICY.build_plan(snap)","-    assert plan == []","-    check_plan(snap, plan)","+    assert len(plan) == ‹masked›, plan","+    assert {(u[‹masked›], u[‹masked›]) for u in plan} == {","+        (‹masked›, ‹masked›), (‹masked›, ‹masked›)}, plan","+    assert {u[‹masked›] for u in plan} == {‹masked›}","+    assert check_plan(snap, plan) == ‹masked›"," "
     ]],
     [166,361,[
       " @test","-def test_newest_version_wins_tie():","-    snap = base_snapshot(","-        releases={‹masked›: [‹masked›, ‹masked›, ‹masked›, ‹masked›]},","-        advisories=[adv(‹masked›, ‹masked›, [{‹masked›: ‹masked›, ‹masked›: ‹masked›}])])","+def test_plain_slots_are_per_upgrade():","+    snap = {","+        ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+        ‹masked›: [","+            dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)], criticality=‹masked›),",
       "+            dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)], criticality=‹masked›),","+        ],","+        ‹masked›: [rel(‹masked›, ‹masked›, ‹masked›), rel(‹masked›, ‹masked›, ‹masked›)],","+        ‹masked›: [adv(‹masked›, ‹masked›, ‹masked›,","+                           [{‹masked›: ‹masked›, ‹masked›: ‹masked›}], severity=‹masked›)],","+        ‹masked›: [","+            exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, fix_by=‹masked›),","+            exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, fix_by=‹masked›),","+        ],","+    }",
-      "     plan = POLICY.build_plan(snap)","-    assert plan == [{‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›}]","+    assert len(plan) == ‹masked› and plan[‹masked›][‹masked›] == ‹masked›, plan","+    assert check_plan(snap, plan) == ‹masked›","+    snap2 = dict(snap, slots=‹masked›)","+    plan2 = POLICY.build_plan(snap2)","+    assert len(plan2) == ‹masked› and check_plan(snap2, plan2) == ‹masked›"," ",
+      "     plan = POLICY.build_plan(snap)","-    assert plan == [{‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›}]","+    assert len(plan) == ‹masked› and plan[‹masked›][‹masked›] == ‹masked›, plan","+    assert check_plan(snap, plan) == ‹masked›","+    snap2 = dict(snap, slots=‹masked›)","+    plan2 = POLICY.build_plan(snap2)","+    assert len(plan2) == ‹masked› and check_plan(snap2, plan2) == ‹masked›"," "
     ]],
     [175,385,[
       " @test","-def test_numeric_version_order():","-    snap = base_snapshot(","-        releases={‹masked›: [‹masked›, ‹masked›, ‹masked›]},","-        advisories=[adv(‹masked›, ‹masked›, [{‹masked›: ‹masked›, ‹masked›: ‹masked›}])])","+def test_ecosystems_are_distinct_packages():","+    snap = {","+        ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+        ‹masked›: [dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›),","+                                   (‹masked›, ‹masked›, ‹masked›)])],",
       "+        ‹masked›: [rel(‹masked›, ‹masked›, ‹masked›), rel(‹masked›, ‹masked›, ‹masked›),","+                     rel(‹masked›, ‹masked›, ‹masked›), rel(‹masked›, ‹masked›, ‹masked›)],","+        ‹masked›: [","+            adv(‹masked›, ‹masked›, ‹masked›, [{‹masked›: ‹masked›, ‹masked›: ‹masked›}]),","+            adv(‹masked›, ‹masked›, ‹masked›, [{‹masked›: ‹masked›, ‹masked›: ‹masked›}]),","+        ],","+        ‹masked›: [","+            exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›),","+            exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›),","+        ],",
-      "+    }","     plan = POLICY.build_plan(snap)","-    assert plan[‹masked›][‹masked›] == ‹masked›, plan","+    assert {(u[‹masked›], u[‹masked›]) for u in plan} == {","+        (‹masked›, ‹masked›), (‹masked›, ‹masked›)}, plan","+    check_plan(snap, plan)"," ",
+      "+    }","     plan = POLICY.build_plan(snap)","-    assert plan[‹masked›][‹masked›] == ‹masked›, plan","+    assert {(u[‹masked›], u[‹masked›]) for u in plan} == {","+        (‹masked›, ‹masked›), (‹masked›, ‹masked›)}, plan","+    check_plan(snap, plan)"," "
     ]],
     [184,408,[
       " @test","-def test_multiple_exposures_one_unit_choose_version_closing_all():","-    snap = base_snapshot(","-        releases={‹masked›: [‹masked›, ‹masked›, ‹masked›, ‹masked›]},","-        advisories=[","-            adv(‹masked›, ‹masked›, [{‹masked›: ‹masked›, ‹masked›: ‹masked›}], severity=‹masked›),","-            adv(‹masked›, ‹masked›, [{‹masked›: ‹masked›, ‹masked›: ‹masked›}], severity=‹masked›),","-        ])","-    # version 1.5.0 closes A1 but opens A2; 3.0.0 closes both","+def test_yanked_release_excluded_even_by_equivalent_spelling():",
       "+    snap = {","+        ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+        ‹masked›: [dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)])],","+        ‹masked›: [rel(‹masked›, ‹masked›, ‹masked›),","+                     rel(‹masked›, ‹masked›, ‹masked›),","+                     rel(‹masked›, ‹masked›, ‹masked›, yanked=True)],","+        ‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                   ‹masked›: ‹masked›, ‹masked›: ‹masked›}],","+        ‹masked›: [adv(‹masked›, ‹masked›, ‹masked›,","+                           [{‹masked›: ‹masked›, ‹masked›: ‹masked›}])],",
-      "+        ‹masked›: [exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›)],","+    }","+    # 1.0.0+b and 1.0.0+other are the same version (build metadata ignored)","     plan = POLICY.build_plan(snap)","-    assert plan == [{‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›}]","+    assert plan == [{‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                     ‹masked›: ‹masked›, ‹masked›: ‹masked›}], plan","     check_plan(snap, plan)",
+      "+        ‹masked›: [exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›)],","+    }","+    # 1.0.0+b and 1.0.0+other are the same version (build metadata ignored)","     plan = POLICY.build_plan(snap)","-    assert plan == [{‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›}]","+    assert plan == [{‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                     ‹masked›: ‹masked›, ‹masked›: ‹masked›}], plan","     check_plan(snap, plan)"
     ]],
     [198,429,[
       " @test","-def test_avoids_opening_worse_exposure():","-    snap = base_snapshot(","-        releases={‹masked›: [‹masked›, ‹masked›, ‹masked›]},","-        advisories=[","-            adv(‹masked›, ‹masked›, [{‹masked›: ‹masked›, ‹masked›: ‹masked›}], severity=‹masked›),","-            adv(‹masked›, ‹masked›, [{‹masked›: ‹masked›, ‹masked›: ‹masked›}],","-                severity=‹masked›, exploited_day=‹masked›),","-        ])","+def test_scan_running_yanked_release_can_upgrade_to_newer():",
       "+    snap = base_plain_snapshot(","+        deployments=[dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)])],","+        releases=[rel(‹masked›, ‹masked›, ‹masked›, yanked=True, yanked_day=‹masked›),","+                  rel(‹masked›, ‹masked›, ‹masked›)],","+        yanks=[{‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›}])","+    snap.pop(‹masked›, None)","     plan = POLICY.build_plan(snap)","-    assert plan[‹masked›][‹masked›] == ‹masked›, plan","+    assert plan == [{‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                     ‹masked›: ‹masked›, ‹masked›: ‹masked›}], plan",
-      "+    assert check_plan(snap, plan) == ‹masked›"," ",
+      "+    assert check_plan(snap, plan) == ‹masked›"," "
     ]],
     [211,443,[
       " @test","-def test_slot_capacity_picks_highest_value_and_orders_output():","-    snap = base_snapshot(","-        slots=‹masked›,","-        deployments=[","-            dep(‹masked›, criticality=‹masked›, packages=[(‹masked›, ‹masked›)]),","-            dep(‹masked›, criticality=‹masked›, packages=[(‹masked›, ‹masked›)]),","-            dep(‹masked›, criticality=‹masked›, packages=[(‹masked›, ‹masked›)]),","-        ],","-        open_exposures=[",
       "-            exp(‹masked›, ‹masked›, ‹masked›, ‹masked›), exp(‹masked›, ‹masked›, ‹masked›, ‹masked›),","-            exp(‹masked›, ‹masked›, ‹masked›, ‹masked›)])","+def test_freezes_block_all_sources_of_state():","+    def make(i, **kw):","+        snap = {","+            ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+            ‹masked›: [","+                dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)], criticality=‹masked›, **kw.get(‹masked›, {})),","+                dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)], criticality=‹masked›),","+            ],",
       "+            ‹masked›: [rel(‹masked›, ‹masked›, ‹masked›),","+                         rel(‹masked›, ‹masked›, ‹masked›)],","+            ‹masked›: [adv(‹masked›, ‹masked›, ‹masked›,","+                               [{‹masked›: ‹masked›, ‹masked›: ‹masked›}])],","+            ‹masked›: [","+                exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›),","+                exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›),","+            ],","+        }","+        snap.update(kw.get(‹masked›, {}))",
       "+        return snap","+","+    for snap in [","+        make(‹masked›, d1={‹masked›: True}),","+        make(‹masked›, extra={‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                                    ‹masked›: ‹masked›, ‹masked›: ‹masked›}]}),","+        make(‹masked›, extra={‹masked›: [‹masked›]}),","+    ]:","+        plan = POLICY.build_plan(snap)","+        assert all(u[‹masked›] != ‹masked› for u in plan), plan",
-      "+        assert any(u[‹masked›] == ‹masked› for u in plan), plan","+        check_plan(snap, plan)","+","+    # a freeze that starts after the plan day does not block today","+    snap = make(‹masked›, extra={‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                                       ‹masked›: ‹masked›, ‹masked›: ‹masked›}]})","     plan = POLICY.build_plan(snap)","-    assert [u[‹masked›] for u in plan] == [‹masked›, ‹masked›], plan","+    assert any(u[‹masked›] == ‹masked› for u in plan), plan","     check_plan(snap, plan)",
+      "+        assert any(u[‹masked›] == ‹masked› for u in plan), plan","+        check_plan(snap, plan)","+","+    # a freeze that starts after the plan day does not block today","+    snap = make(‹masked›, extra={‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                                       ‹masked›: ‹masked›, ‹masked›: ‹masked›}]})","     plan = POLICY.build_plan(snap)","-    assert [u[‹masked›] for u in plan] == [‹masked›, ‹masked›], plan","+    assert any(u[‹masked›] == ‹masked› for u in plan), plan","     check_plan(snap, plan)"
     ]],
     [228,483,[
       " @test","-def test_rule4_keeps_all_closable_units_when_slots_remain():","-    snap = base_snapshot(","-        slots=‹masked›,","-        deployments=[dep(‹masked›, packages=[(‹masked›, ‹masked›)]),","-                     dep(‹masked›, windows=[‹masked›], packages=[(‹masked›, ‹masked›)]),","-                     dep(‹masked›, packages=[(‹masked›, ‹masked›)])],","-        open_exposures=[exp(‹masked›, ‹masked›, ‹masked›, ‹masked›),","-                        exp(‹masked›, ‹masked›, ‹masked›, ‹masked›),","-                        exp(‹masked›, ‹masked›, ‹masked›, ‹masked›)])",
@@ -2113,16 +2187,16 @@ const traceHunks={
       "+         {‹masked›: ‹masked›, ‹masked›: ‹masked›}, ‹masked›),","+        (‹masked›, ‹masked›, [‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›,","+                          ‹masked›], {‹masked›: ‹masked›, ‹masked›: ‹masked›},","+         ‹masked›),","+        (‹masked›, ‹masked›, [‹masked›, ‹masked›, ‹masked›, ‹masked›],","+         {‹masked›: ‹masked›, ‹masked›: ‹masked›}, ‹masked›),","+    ]","+    for eco, running, releases, rng, expected in cases:","+        snap = {","+            ‹masked›: ‹masked›, ‹masked›: ‹masked›,",
       "+            ‹masked›: [dep(‹masked›, [(eco, ‹masked›, running)])],","+            ‹masked›: [rel(eco, ‹masked›, v) for v in releases],","+            ‹masked›: [adv(‹masked›, eco, ‹masked›, [rng], severity=‹masked›)],","+            ‹masked›: [exp(‹masked›, ‹masked›, eco, ‹masked›, running)],","+        }","+        plan = POLICY.build_plan(snap)","+        assert plan and plan[‹masked›][‹masked›] == expected, (eco, releases, plan)","+        check_plan(snap, plan)","+","+",
       "+@test","+def test_release_spelling_is_preserved():","+    snap = {","+        ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+        ‹masked›: [dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)])],","+        ‹masked›: [rel(‹masked›, ‹masked›, ‹masked›),","+                     rel(‹masked›, ‹masked›, ‹masked›)],","+        ‹masked›: [adv(‹masked›, ‹masked›, ‹masked›,","+                           [{‹masked›: ‹masked›, ‹masked›: ‹masked›}])],","+        ‹masked›: [exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›)],",
-      "+    }","     plan = POLICY.build_plan(snap)","-    check_plan(snap, plan)","-    # rule 4 requires every windowed closable unit (d1 and d3) to be handled","-    assert {‹masked›, ‹masked›} <= {u[‹masked›] for u in plan}","+    assert plan[‹masked›][‹masked›] == ‹masked›, plan"," ",
+      "+    }","     plan = POLICY.build_plan(snap)","-    check_plan(snap, plan)","-    # rule 4 requires every windowed closable unit (d1 and d3) to be handled","-    assert {‹masked›, ‹masked›} <= {u[‹masked›] for u in plan}","+    assert plan[‹masked›][‹masked›] == ‹masked›, plan"," "
     ]],
     [244,529,[
       " @test","-def test_unclosable_exposure_and_partial_slots_valid():","-    snap = base_snapshot(","-        slots=‹masked›,","-        releases={‹masked›: [‹masked›, ‹masked›]},","-        advisories=[adv(‹masked›, ‹masked›, [{‹masked›: ‹masked›, ‹masked›: ‹masked›}])])","+def test_rule4_and_spare_slots_valid():","+    snap = {","+        ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+        ‹masked›: [",
       "+            dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)]),","+            dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)]),","+            dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)], windows=[‹masked›]),","+            dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)], frozen=True),","+        ],","+        ‹masked›: [rel(‹masked›, ‹masked›, ‹masked›), rel(‹masked›, ‹masked›, ‹masked›),","+                     rel(‹masked›, ‹masked›, ‹masked›), rel(‹masked›, ‹masked›, ‹masked›),","+                     rel(‹masked›, ‹masked›, ‹masked›), rel(‹masked›, ‹masked›, ‹masked›)],","+        ‹masked›: [","+            adv(‹masked›, ‹masked›, ‹masked›, [{‹masked›: ‹masked›, ‹masked›: ‹masked›}]),",
       "+            adv(‹masked›, ‹masked›, ‹masked›, [{‹masked›: ‹masked›, ‹masked›: ‹masked›}]),","+            adv(‹masked›, ‹masked›, ‹masked›, [{‹masked›: ‹masked›, ‹masked›: ‹masked›}]),","+        ],","+        ‹masked›: [","+            exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›),","+            exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›),","+            exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›),","+            exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›),","+        ],","+    }",
-      "     plan = POLICY.build_plan(snap)","-    assert plan == []","     check_plan(snap, plan)","+    assert {u[‹masked›] for u in plan} >= {‹masked›, ‹masked›}"," ",
+      "     plan = POLICY.build_plan(snap)","-    assert plan == []","     check_plan(snap, plan)","+    assert {u[‹masked›] for u in plan} >= {‹masked›, ‹masked›}"," "
     ]],
     [256,560,[
-      " def test_deterministic_and_no_mutation():","-    snap = base_snapshot()","+    snap = base_plain_snapshot()","     frozen = copy.deepcopy(snap)",
+      " def test_deterministic_and_no_mutation():","-    snap = base_snapshot()","+    snap = base_plain_snapshot()","     frozen = copy.deepcopy(snap)"
     ]],
     [265,569,[
       " @test","-def test_accepts_minimum_mapping_snapshot():","+def test_snapshot_forms_equivalent():","+    full = base_plain_snapshot()","     minimal = {","-        ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","-        ‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","-                         ‹masked›: [‹masked›], ‹masked›: [{‹masked›: ‹masked›,","-                                                      ‹masked›: ‹masked›}],","-                         ‹masked›: None}],",
@@ -2130,14 +2204,14 @@ const traceHunks={
       "+                        ‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›}],","+                        ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                        ‹masked›: None}],","+        ‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                            ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                            ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                            ‹masked›: False, ‹masked›: False}],","     }","-    plan = POLICY.build_plan(minimal)","-    assert plan == [{‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›}]",
       "-    check_plan(minimal, plan)","+    a = POLICY.build_plan(full)","+    b = POLICY.build_plan(minimal)","+    assert a == b == [{‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                       ‹masked›: ‹masked›, ‹masked›: ‹masked›}]","+","+    nested = copy.deepcopy(full)","+    nested.pop(‹masked›)","+    c = POLICY.build_plan(nested)","+    flat = copy.deepcopy(full)",
       "+    flat.pop(‹masked›)","+    flat[‹masked›] = {","+        ‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›},","+                       {‹masked›: ‹masked›, ‹masked›: ‹masked›}]}","+    d = POLICY.build_plan(flat)","+    assert a == c == d","+    adv_grouped = copy.deepcopy(full)","+    adv_grouped.pop(‹masked›)","+    adv_grouped[‹masked›] = {‹masked›: [{","+        ‹masked›: ‹masked›, ‹masked›: ‹masked›,",
-      "+        ‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›}],","+        ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+        ‹masked›: None}]}","+    e = POLICY.build_plan(adv_grouped)","+    assert e == a"," ",
+      "+        ‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›}],","+        ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+        ‹masked›: None}]}","+    e = POLICY.build_plan(adv_grouped)","+    assert e == a"," "
     ]],
     [283,614,[
       " @test","-def test_accepts_full_list_and_grouped_summary_equivalently():","-    a = base_snapshot(","-        releases=[{‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›},","-                  {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›}],","-        releases_by_package={‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›},","-                                      {‹masked›: ‹masked›, ‹masked›: ‹masked›}]})","-    b = base_snapshot()","-    b.pop(‹masked›)","-    b[‹masked›] = {‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›},",
       "-                                         {‹masked›: ‹masked›, ‹masked›: ‹masked›}]}","-    c = base_snapshot(advisories_by_package={‹masked›: [","-        adv(‹masked›, ‹masked›, [{‹masked›: ‹masked›, ‹masked›: ‹masked›}])]})","-    c.pop(‹masked›)","-    pa, pb, pc = POLICY.build_plan(a), POLICY.build_plan(b), POLICY.build_plan(c)","-    assert pa == pb == pc == [{‹masked›: ‹masked›, ‹masked›: ‹masked›,","-                               ‹masked›: ‹masked›}]","+def test_yanks_freeze_and_advisory_summary_forms():","+    snap = {","+        ‹masked›: ‹masked›, ‹masked›: ‹masked›,",
       "+        ‹masked›: [","+            dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)], frozen=False),","+            dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)]),","+        ],","+        ‹masked›: {‹masked›: {‹masked›: [","+            {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: False},","+            {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: True},","+            {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: False}]}},","+        ‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                   ‹masked›: ‹masked›, ‹masked›: ‹masked›}],",
       "+        ‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›}],","+        ‹masked›: {‹masked›: [{","+            ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+            ‹masked›: [{‹masked›: ‹masked›, ‹masked›: ‹masked›}],","+            ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+            ‹masked›: None}]},","+        ‹masked›: [","+            exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›),","+            exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›),","+        ],",
-      "+    }","+    plan = POLICY.build_plan(snap)","+    assert [u[‹masked›] for u in plan] == [‹masked›], plan","+    assert plan[‹masked›][‹masked›] == ‹masked›","+    check_plan(snap, plan)"," ",
+      "+    }","+    plan = POLICY.build_plan(snap)","+    assert [u[‹masked›] for u in plan] == [‹masked›], plan","+    assert plan[‹masked›][‹masked›] == ‹masked›","+    check_plan(snap, plan)"," "
     ]],
     [303,646,[
       " def test_random_synthetic_instances_are_valid():","-    rng = random.Random(‹masked›)","-    for _ in range(‹masked›):","-        day = rng.randrange(‹masked›, ‹masked›)","-        slots = rng.choice([‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›])","-        packages = [f\"pkg{i}\" for i in range(‹masked›)]","-        releases = {}","-        for p in packages:","-            vs = [‹masked›]","-            for k in range(rng.randint(‹masked›, ‹masked›)):",
@@ -2149,7 +2223,7 @@ const traceHunks={
       "-                                  day=rng.randrange(‹masked›, day + ‹masked›),","-                                  exploited_day=(day if rng.random() < ‹masked› else None)))","-        for a in advisories:","-            for d in deployments:","-                running = {p[‹masked›]: p[‹masked›] for p in d[‹masked›]}.get(a[‹masked›])","-                if running and inside(version(running), a[‹masked›]):","-                    open_exposures.append(exp(","-                        d[‹masked›], a[‹masked›], a[‹masked›], running,","-                        fix_by=day + rng.choice([‹masked›, ‹masked›, ‹masked›, ‹masked›]), opened_day=‹masked›))","-        snap = {‹masked›: day, ‹masked›: slots, ‹masked›: day, ‹masked›: ‹masked›,",
       "-                ‹masked›: deployments, ‹masked›: releases,","-                ‹masked›: advisories, ‹masked›: open_exposures}","+            deployments.append(dep(dep_id, chosen, criticality=rng.randint(‹masked›, ‹masked›),","+                                   windows=windows, frozen=rng.random() < ‹masked›))","+        ai = ‹masked›","+        for eco in ecos:","+            for pkg in (‹masked›, ‹masked›):","+                vs = versions[eco]","+                intro = vs[‹masked›]","+                fixed = rng.choice(vs[‹masked›:])",
       "+                advisories.append(adv(f\"A{ai}\", eco, pkg,","+                                      [{‹masked›: intro, ‹masked›: fixed}],","+                                      severity=rng.randint(‹masked›, ‹masked›),","+                                      likelihood=rng.randint(‹masked›, ‹masked›),","+                                      exploited_day=day if rng.random() < ‹masked› else None))","+                ai += ‹masked›","+        for d in deployments:","+            for eco, pkg, running in d[‹masked›]:","+                for a in advisories:","+                    if a[‹masked›] == eco and a[‹masked›] == pkg and \\",
-      "+                            inside(eco, running, a[‹masked›]):","+                        exposures.append(exp(d[‹masked›], a[‹masked›],","+                                             eco, pkg, running,","+                                             fix_by=day + rng.choice([‹masked›, ‹masked›, ‹masked›, ‹masked›]),","+                                             exploited=a[‹masked›] is not None))","+        snap = {‹masked›: day, ‹masked›: slots, ‹masked›: deployments,","+                ‹masked›: releases, ‹masked›: advisories,","+                ‹masked›: exposures}","         plan = POLICY.build_plan(snap)",
+      "+                            inside(eco, running, a[‹masked›]):","+                        exposures.append(exp(d[‹masked›], a[‹masked›],","+                                             eco, pkg, running,","+                                             fix_by=day + rng.choice([‹masked›, ‹masked›, ‹masked›, ‹masked›]),","+                                             exploited=a[‹masked›] is not None))","+        snap = {‹masked›: day, ‹masked›: slots, ‹masked›: deployments,","+                ‹masked›: releases, ‹masked›: advisories,","+                ‹masked›: exposures}","         plan = POLICY.build_plan(snap)"
     ]],
     [351,706,[
       " @test","-def test_bounded_decision_time_on_largest_shape():","-    rng = random.Random(‹masked›)","-    packages = [f\"pkg{i:03d}\" for i in range(‹masked›)]","-    releases = {}","-    for p in packages:","-        releases[p] = [f\"1.{k}.0\" for k in range(‹masked›)]","+def test_bounded_decision_time_at_max_shape():","+    rng = random.Random(‹masked›)","+    ecos = [‹masked›, ‹masked›, ‹masked›, ‹masked›]",
@@ -2159,72 +2233,72 @@ const traceHunks={
       "     for k in range(‹masked›):","-        p = rng.choice(packages)","-        advisories.append(adv(f\"A{k:04d}\", p, [{‹masked›: ‹masked›,","-                                                ‹masked›: ‹masked›}],","-                              severity=rng.randint(‹masked›, ‹masked›), likelihood=rng.randint(‹masked›, ‹masked›)))","-    open_exposures = []","-    for d in deployments:","-        for pkg in d[‹masked›][:‹masked›]:","-            if pkg[‹masked›] == ‹masked›:","-                for a in advisories:",
       "-                    if a[‹masked›] == pkg[‹masked›]:","-                        open_exposures.append(exp(d[‹masked›], a[‹masked›],","-                                                  a[‹masked›], pkg[‹masked›],","-                                                  fix_by=‹masked›))","-                        break","-    snap = {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+        eco, pkg = rng.choice(packages)","+        advisories.append(adv(f\"A{k:04d}\", eco, pkg,","+                              [{‹masked›: versions[eco][‹masked›],","+                                ‹masked›: versions[eco][min(len(versions[eco]) - ‹masked›,",
       "+                                                           rng.randint(‹masked›, ‹masked›))]}],","+                              severity=rng.randint(‹masked›, ‹masked›),","+                              likelihood=rng.randint(‹masked›, ‹masked›)))","+    for d in deployments[:‹masked›]:","+        eco, pkg, running = d[‹masked›][‹masked›][‹masked›], \\","+            d[‹masked›][‹masked›][‹masked›], d[‹masked›][‹masked›][‹masked›]","+        for a in advisories:","+            if a[‹masked›] == eco and a[‹masked›] == pkg:","+                open_exposures.append(exp(d[‹masked›], a[‹masked›],","+                                          eco, pkg, running, fix_by=‹masked›))",
-      "+                break","+    snap = {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","             ‹masked›: deployments, ‹masked›: releases,",
-    ]],
-  ],
+      "+                break","+    snap = {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","             ‹masked›: deployments, ‹masked›: releases,"
+    ]]
+  ]
 },
 "6f5f50bbf7e5124b8db1254fd5597e33456d8df4":{
   "stage-2/app/config.py":[
     [7,7,[
-      " ","-POLICY_SWITCH = \"reference\"","+POLICY_SWITCH = \"optimized\"",
-    ]],
+      " ","-POLICY_SWITCH = \"reference\"","+POLICY_SWITCH = \"optimized\""
+    ]]
   ],
   "stage-2/selftest.py":[
     [380,380,[
-      "                for u in body[‹masked›][‹masked›]}","-        check(ups == {(‹masked›, ‹masked›, ‹masked›): ‹masked›,","-                      (‹masked›, ‹masked›, ‹masked›): ‹masked›}, f\"shared slot upgrades {ups}\")","+        check(ups.get((‹masked›, ‹masked›, ‹masked›)) == ‹masked›","+              and ups.get((‹masked›, ‹masked›, ‹masked›)) == ‹masked›, f\"shared slot upgrades {ups}\")","+        groups = {(u[‹masked›], u[‹masked›], u[‹masked›])","+                  for u in body[‹masked›][‹masked›] if u[‹masked›] != ‹masked›}","+        check(len(groups) <= ‹masked›, f\"shared slot cost <= 1: {ups}\")"," ",
+      "                for u in body[‹masked›][‹masked›]}","-        check(ups == {(‹masked›, ‹masked›, ‹masked›): ‹masked›,","-                      (‹masked›, ‹masked›, ‹masked›): ‹masked›}, f\"shared slot upgrades {ups}\")","+        check(ups.get((‹masked›, ‹masked›, ‹masked›)) == ‹masked›","+              and ups.get((‹masked›, ‹masked›, ‹masked›)) == ‹masked›, f\"shared slot upgrades {ups}\")","+        groups = {(u[‹masked›], u[‹masked›], u[‹masked›])","+                  for u in body[‹masked›][‹masked›] if u[‹masked›] != ‹masked›}","+        check(len(groups) <= ‹masked›, f\"shared slot cost <= 1: {ups}\")"," "
     ]],
     [398,401,[
       "         status, body = c.post(‹masked›, ‹masked›, {‹masked›: ‹masked›, ‹masked›: ‹masked›}, h.key())","-        check(status == ‹masked› and len(body[‹masked›][‹masked›]) == ‹masked›,","-              f\"plain slots {body}\")","+        check(status == ‹masked›, f\"plain slots status {status} {body}\")","+        groups = {(u[‹masked›], u[‹masked›], u[‹masked›])","+                  for u in body[‹masked›][‹masked›] if u[‹masked›] != ‹masked›}","+        cost = len(groups) + sum(u[‹masked›] == ‹masked›","+                                 for u in body[‹masked›][‹masked›])","+        check(cost == ‹masked›, f\"plain/group slots cost {cost}: {body}\")","+        plain_ups = [u for u in body[‹masked›][‹masked›] if u[‹masked›] == ‹masked›]",
-      "+        check(len(plain_ups) <= ‹masked›, f\"plain slots not shared {plain_ups}\")"," ",
-    ]],
-  ],
+      "+        check(len(plain_ups) <= ‹masked›, f\"plain slots not shared {plain_ups}\")"," "
+    ]]
+  ]
 },
 "ee31294ef289ab4094235f5577b8399e13c6587b":{
   "factory/ledger-2.md":[
     [29,29,[
       " ","-- Verifier ACCEPT on 93e98d4b at 03:39:50Z (`Not run: none`). — waiting for Evaluator verdict and Optimizer HANDOFF.","+- Verifier ACCEPT on 93e98d4b at 03:39:50Z (`Not run: none`). Evaluator PASS on 93e98d4b at 03:54:01Z. — reference build measured.","+- Optimizer HANDOFF at 03:50:58Z (module stage-2/policy.py, ccbe139); Builder BUILD 6f5f50bbf7e5124b8db1254fd5597e33456d8df4 at 03:52:40Z takes the module unchanged, POLICY_SWITCH=optimized (claimed +65.474% default); Verifier ACCEPT on 6f5f50bb at 03:55:34Z (`Not run: none`). — waiting for Evaluator verdict on 6f5f50bb."," "," ## Current sha","-93e98d4bdedf1bee4c4467637d6e3ecdc0469c5c","+6f5f50bbf7e5124b8db1254fd5597e33456d8df4"," "," ## Expected next record",
-      "-PASS or FAIL from Evaluator; then HANDOFF from Optimizer","+PASS or FAIL from Evaluator on 6f5f50bb"," ",
-    ]],
-  ],
+      "-PASS or FAIL from Evaluator; then HANDOFF from Optimizer","+PASS or FAIL from Evaluator on 6f5f50bb"," "
+    ]]
+  ]
 },
 "8a0f64ec02011a31e1b4f374d16000fca7a768fe":{
   "factory/ledger-2.md":[
     [31,31,[
-      " - Optimizer HANDOFF at 03:50:58Z (module stage-2/policy.py, ccbe139); Builder BUILD 6f5f50bbf7e5124b8db1254fd5597e33456d8df4 at 03:52:40Z takes the module unchanged, POLICY_SWITCH=optimized (claimed +65.474% default); Verifier ACCEPT on 6f5f50bb at 03:55:34Z (`Not run: none`). — waiting for Evaluator verdict on 6f5f50bb.","+- NUDGED Evaluator at 04:12Z: `Awaited: PASS or FAIL on 6f5f50bbf7e5124b8db1254fd5597e33456d8df4` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min."," ",
-    ]],
-  ],
+      " - Optimizer HANDOFF at 03:50:58Z (module stage-2/policy.py, ccbe139); Builder BUILD 6f5f50bbf7e5124b8db1254fd5597e33456d8df4 at 03:52:40Z takes the module unchanged, POLICY_SWITCH=optimized (claimed +65.474% default); Verifier ACCEPT on 6f5f50bb at 03:55:34Z (`Not run: none`). — waiting for Evaluator verdict on 6f5f50bb.","+- NUDGED Evaluator at 04:12Z: `Awaited: PASS or FAIL on 6f5f50bbf7e5124b8db1254fd5597e33456d8df4` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min."," "
+    ]]
+  ]
 },
 "3726fd79b0e885cd2b065ec70be3f8999374ed6e":{
   "factory/ledger-2.md":[
     [10,10,[
       " ## Requirements","-- [ ] R1: ecosystems `plain|wren|heron|crane` on releases, advisories, scans; default plain; invalid 422; ecosystem carried on every package record and exposure; packages ordered by ecosystem then package (§Ecosystems) — Builder — pending","-- [ ] R2: per-ecosystem version syntax and order (plain, wren, heron, crane); same version by order; text kept as written; invalid or >64 chars 422 (§Versions) — Builder — pending","-- [ ] R3: GET /exposures `ecosystem` filter, invalid 422 (§Ecosystems) — Builder — pending","-- [ ] R4: plan slots: one slot per non-plain package+version across deployments, per-upgrade for plain; rules 3 and 4 count slots (§Plans) — Builder/Optimizer — pending","-- [ ] R5: POST /yanks feed, idempotent, unknown_release 409, already_yanked 409; yanked releases not upgradable, still scannable (§Yanked releases) — Builder — pending","-- [ ] R6: POST /freezes team/ops, 404 unknown/other team, from>=day, until>=from, idempotent; frozen days excluded from plans (§Freezes) — Builder — pending","-- [ ] R7: POST /_test/import accepts stage-1 export, plain packages, prior responses repeated (§Upgrades) — Builder — pending","-- [ ] R8: GET /dashboard page, no token, no external loads, all required data-testid elements and behaviors (§Dashboard) — Builder — pending","-- [ ] R9: stage-1 requirements continue to apply (§ stage-2 header) — Builder — pending",
       "-- [ ] R10: policy beats the stage-2 starting policy on held quarters with its own fresh seeds — Optimizer — pending","-- [ ] R11: Verifier ACCEPT on a BUILD sha — Verifier — pending","-- [ ] R12: Evaluator PASS on objective, latency and consistency gates — Evaluator — pending","+- [x] R1: ecosystems `plain|wren|heron|crane` on releases, advisories, scans; default plain; invalid 422; ecosystem carried on every package record and exposure; packages ordered by ecosystem then package (§Ecosystems) — Builder — Verifier ACCEPT 6f5f50bb: B1..B9,B11-B15,B20 pass; shipped checks 20/20","+- [x] R2: per-ecosystem version syntax and order (plain, wren, heron, crane); same version by order; text kept as written; invalid or >64 chars 422 (§Versions) — Builder — Verifier ACCEPT 6f5f50bb: B1..B20 pass","+- [x] R3: GET /exposures `ecosystem` filter, invalid 422 (§Ecosystems) — Builder — Verifier ACCEPT 6f5f50bb: B1..B20 pass","+- [x] R4: plan slots: one slot per non-plain package+version across deployments, per-upgrade for plain; rules 3 and 4 count slots (§Plans) — Builder/Optimizer — Verifier ACCEPT 6f5f50bb: B1..B20 pass; volume plan0 0.102s","+- [x] R5: POST /yanks feed, idempotent, unknown_release 409, already_yanked 409; yanked releases not upgradable, still scannable (§Yanked releases) — Builder — Verifier ACCEPT 6f5f50bb: B1..B20 pass","+- [x] R6: POST /freezes team/ops, 404 unknown/other team, from>=day, until>=from, idempotent; frozen days excluded from plans (§Freezes) — Builder — Verifier ACCEPT 6f5f50bb: B1..B20 pass","+- [x] R7: POST /_test/import accepts stage-1 export, plain packages, prior responses repeated (§Upgrades) — Builder — Verifier ACCEPT 6f5f50bb: check_stage2.py --stage1-export 14/14",
-      "+- [x] R8: GET /dashboard page, no token, no external loads, all required data-testid elements and behaviors (§Dashboard) — Builder — Verifier ACCEPT 6f5f50bb: check_dashboard.py PASSED at 360/1280 px, 18 screenshots","+- [x] R9: stage-1 requirements continue to apply (§ stage-2 header) — Builder — Verifier ACCEPT 6f5f50bb: shipped checks 20/20 (stage 1 8/8, stage 2 12/12); restart check passed","+- [x] R10: policy beats the stage-2 starting policy on held quarters with its own fresh seeds — Optimizer — Evaluator PASS 6f5f50bb: default mean +61.8275% (worst +52.1033%), largest mean +68.2359% (worst +62.0013%), 0 of 10 worse on both","+- [x] R11: Verifier ACCEPT on a BUILD sha — Verifier — ACCEPT 6f5f50bb at 03:55:34Z, `Not run: none`","+- [x] R12: Evaluator PASS on objective, latency and consistency gates — Evaluator — PASS 6f5f50bb at 04:14:31Z: latency p50 0.69 ms / p99 20.93 ms / max 92.07 ms (budget 1000 ms), audit clean, differential match"," ",
+      "+- [x] R8: GET /dashboard page, no token, no external loads, all required data-testid elements and behaviors (§Dashboard) — Builder — Verifier ACCEPT 6f5f50bb: check_dashboard.py PASSED at 360/1280 px, 18 screenshots","+- [x] R9: stage-1 requirements continue to apply (§ stage-2 header) — Builder — Verifier ACCEPT 6f5f50bb: shipped checks 20/20 (stage 1 8/8, stage 2 12/12); restart check passed","+- [x] R10: policy beats the stage-2 starting policy on held quarters with its own fresh seeds — Optimizer — Evaluator PASS 6f5f50bb: default mean +61.8275% (worst +52.1033%), largest mean +68.2359% (worst +62.0013%), 0 of 10 worse on both","+- [x] R11: Verifier ACCEPT on a BUILD sha — Verifier — ACCEPT 6f5f50bb at 03:55:34Z, `Not run: none`","+- [x] R12: Evaluator PASS on objective, latency and consistency gates — Evaluator — PASS 6f5f50bb at 04:14:31Z: latency p50 0.69 ms / p99 20.93 ms / max 92.07 ms (budget 1000 ms), audit clean, differential match"," "
     ]],
     [28,28,[
-      " - BUILD 93e98d4bdedf1bee4c4467637d6e3ecdc0469c5c posted by Builder 03:31:30Z (reference policy); Builder moved HEAD to d5d67f7 for Optimizer CONTRACT snapshot fields. — `next` = WAIT_VERDICTS.","-"," - Verifier ACCEPT on 93e98d4b at 03:39:50Z (`Not run: none`). Evaluator PASS on 93e98d4b at 03:54:01Z. — reference build measured.",
+      " - BUILD 93e98d4bdedf1bee4c4467637d6e3ecdc0469c5c posted by Builder 03:31:30Z (reference policy); Builder moved HEAD to d5d67f7 for Optimizer CONTRACT snapshot fields. — `next` = WAIT_VERDICTS.","-"," - Verifier ACCEPT on 93e98d4b at 03:39:50Z (`Not run: none`). Evaluator PASS on 93e98d4b at 03:54:01Z. — reference build measured."
     ]],
     [32,31,[
-      " - NUDGED Evaluator at 04:12Z: `Awaited: PASS or FAIL on 6f5f50bbf7e5124b8db1254fd5597e33456d8df4` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min.","+- Evaluator PASS on 6f5f50bb at 04:14:31Z. `next` = CLOSE:6f5f50bb ACCEPT and PASS on the latest BUILD. Tree clean; `git diff --quiet cf1e5c0 HEAD -- stage-1/` exit 0; `git diff --quiet 6f5f50bb HEAD -- stage-2/` exit 0. — closed stage 2."," ",
+      " - NUDGED Evaluator at 04:12Z: `Awaited: PASS or FAIL on 6f5f50bbf7e5124b8db1254fd5597e33456d8df4` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min.","+- Evaluator PASS on 6f5f50bb at 04:14:31Z. `next` = CLOSE:6f5f50bb ACCEPT and PASS on the latest BUILD. Tree clean; `git diff --quiet cf1e5c0 HEAD -- stage-1/` exit 0; `git diff --quiet 6f5f50bb HEAD -- stage-2/` exit 0. — closed stage 2."," "
     ]],
     [37,37,[
-      " ## Expected next record","-PASS or FAIL from Evaluator on 6f5f50bb","+CONTRACT from all four (stage 3)"," ",
+      " ## Expected next record","-PASS or FAIL from Evaluator on 6f5f50bb","+CONTRACT from all four (stage 3)"," "
     ]],
     [43,43,[
-      " ## Outcome","-open","+closed",
-    ]],
-  ],
+      " ## Outcome","-open","+closed"
+    ]]
+  ]
 },
 "d9af9f165057000e706f2a4056c774e1410c4d1f":{
   "stage-3/.gitignore":[
     [0,1,[
-      "+__pycache__/","+*.pyc","+data/",
-    ]],
+      "+__pycache__/","+*.pyc","+data/"
+    ]]
   ],
   "stage-3/Dockerfile":[
     [0,1,[
-      "+FROM python:3.12-slim","+","+WORKDIR /app","+COPY . /app","+","+ENV PORT=8000","+ENV DATA_DIR=/app/data","+EXPOSE 8000","+","+CMD [\"python3\", \"serve.py\"]",
-    ]],
+      "+FROM python:3.12-slim","+","+WORKDIR /app","+COPY . /app","+","+ENV PORT=8000","+ENV DATA_DIR=/app/data","+EXPOSE 8000","+","+CMD [\"python3\", \"serve.py\"]"
+    ]]
   ],
   "stage-3/INTERFACE.md":[
     [0,1,[
@@ -2239,25 +2313,25 @@ const traceHunks={
       "+- `advisories` sorted by `advisory_id`; `plans[].upgrades[]` carry","+  `{deployment_id, ecosystem, package, version}`.","+- `freezes` is the full freeze history; `open_exposures` carries ecosystem.","+- Optimizer may ask in CONTRACT for any further field the service can know; Builder adds it.","+","+## Returns","+","+A JSON-serialisable list of upgrades, each exactly:","+","+```json",
       "+{\"deployment_id\": \"d1\", \"ecosystem\": \"heron\", \"package\": \"libz\", \"version\": \"2.0\"}","+```","+","+Rules the service validates (spec §1 rules 3-4 as amended by stage 2):","+- not frozen on `day`; `windows` include `day mod 7`; package (ecosystem+name) is installed","+  with a running version; target is a released, not-yanked version (same version by the","+  ecosystem order) strictly newer than the running one; at most one upgrade per","+  `(deployment_id, ecosystem, package)`;","+- slot cost: one slot per distinct `(ecosystem, package, version-as-released)` for","+  non-plain ecosystems, one slot per upgrade for `plain`; total cost <= `slots`;",
       "+- when total cost < `slots`, no further legal exposure-closing upgrade may exist.","+- Canonical return order (Optimizer CONTRACT): `deployment_id`, then `ecosystem`, `package`.","+","+## Fallback","+","+The stage-2 starting policy (stage-1 §14 with ecosystem versions, shared slots, no frozen","+deployment and no yanked release) implemented in `stage-2/app/reference_policy.py` /","+`policy_runner.py`. Used when the switch is `reference`, or when the module raises, exceeds","+the wait, or returns a malformed/illegal plan.","+",
-      "+## Switch","+","+`POLICY_SWITCH` in `stage-2/app/config.py`; values `\"reference\"` or `\"optimized\"`.","+","+## Files","+","+- Builder: `stage-2/Dockerfile`, `stage-2/RUN.md`, `stage-2/serve.py`, `stage-2/app/**`,","+  `stage-2/selftest.py`","+- Optimizer: `stage-2/policy.py`, `stage-2/test_policy_interface.py`",
-    ]],
+      "+## Switch","+","+`POLICY_SWITCH` in `stage-2/app/config.py`; values `\"reference\"` or `\"optimized\"`.","+","+## Files","+","+- Builder: `stage-2/Dockerfile`, `stage-2/RUN.md`, `stage-2/serve.py`, `stage-2/app/**`,","+  `stage-2/selftest.py`","+- Optimizer: `stage-2/policy.py`, `stage-2/test_policy_interface.py`"
+    ]]
   ],
   "stage-3/RUN.md":[
     [0,1,[
       "+# Exposure stage 2 - build and run","+","+Build the image:","+","+```sh","+docker build -t exposure-stage2 stage-2","+```","+","+Start the service (the service listens on `$PORT`, default 8000; state is stored under","+`$DATA_DIR`, default `/app/data`, inside the container filesystem so it survives restarts",
       "+of the same container):","+","+```sh","+docker run --rm -p 8000:8000 -e PORT=8000 exposure-stage2","+```","+","+Health check and operations dashboard (dashboard needs no token):","+","+```sh","+curl -s http://127.0.0.1:8000/health",
-      "+open http://127.0.0.1:8000/dashboard","+```","+","+Without Docker (Python 3.12 standard library only):","+","+```sh","+PORT=8000 DATA_DIR=./data python3 stage-2/serve.py","+```","+","+Policy switch: `stage-2/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`.",
-    ]],
+      "+open http://127.0.0.1:8000/dashboard","+```","+","+Without Docker (Python 3.12 standard library only):","+","+```sh","+PORT=8000 DATA_DIR=./data python3 stage-2/serve.py","+```","+","+Policy switch: `stage-2/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`."
+    ]]
   ],
   "stage-3/app/__init__.py":[
     [0,1,[
-      "+\"\"\"Exposure stage 1 service package.\"\"\"",
-    ]],
+      "+\"\"\"Exposure stage 1 service package.\"\"\""
+    ]]
   ],
   "stage-3/app/config.py":[
     [0,1,[
-      "+\"\"\"Configuration switch between the reference policy and the optimized policy module.","+","+POLICY_SWITCH is a constant in code.  \"reference\" uses the stage-2 starting policy","+implemented in the service; \"optimized\" calls stage-2/policy.py and falls back to the","+reference policy if the module fails, is slow, or returns an illegal plan.","+\"\"\"","+","+POLICY_SWITCH = \"optimized\"",
-    ]],
+      "+\"\"\"Configuration switch between the reference policy and the optimized policy module.","+","+POLICY_SWITCH is a constant in code.  \"reference\" uses the stage-2 starting policy","+implemented in the service; \"optimized\" calls stage-2/policy.py and falls back to the","+reference policy if the module fails, is slow, or returns an illegal plan.","+\"\"\"","+","+POLICY_SWITCH = \"optimized\""
+    ]]
   ],
   "stage-3/app/dashboard.py":[
     [0,1,[
@@ -2305,14 +2379,14 @@ const traceHunks={
       "+        return;","+      }","+      hideError();","+      renderExposures(Array.isArray(page.exposures) ? page.exposures : []);","+      fleet.hidden = false;","+      loaded = true;","+      statusEl.textContent = \"Exposures loaded.\";","+    } catch (err) {","+      if (mine !== sequence) {","+        return;",
       "+      }","+      showError(err && err.message ? err.message : \"Could not load exposures.\");","+    }","+  }","+","+  openButton.addEventListener(\"click\", loadFleet);","+  refreshButton.addEventListener(\"click\", loadFleet);","+  ecoSelect.addEventListener(\"change\", function () {","+    if (loaded) {","+      reloadExposures();",
       "+    }","+  });","+  tokenInput.addEventListener(\"keydown\", function (event) {","+    if (event.key === \"Enter\") {","+      loadFleet();","+    }","+  });","+","+  clearFleet();","+  errorBox.hidden = true;",
-      "+})();","+<\/script>","+<\/body>","+<\/html>","+\"\"\"",
-    ]],
+      "+})();","+<\/script>","+<\/body>","+<\/html>","+\"\"\""
+    ]]
   ],
   "stage-3/app/errors.py":[
     [0,1,[
       "+\"\"\"API errors.\"\"\"","+","+","+class ApiError(Exception):","+    def __init__(self, status, code, message):","+        super().__init__(message)","+        self.status = status","+        self.code = code","+        self.message = message","+",
-      "+    def body(self):","+        return {\"error\": {\"code\": self.code, \"message\": self.message}}","+","+","+def validation_failed(message=\"validation failed\"):","+    return ApiError(422, \"validation_failed\", message)",
-    ]],
+      "+    def body(self):","+        return {\"error\": {\"code\": self.code, \"message\": self.message}}","+","+","+def validation_failed(message=\"validation failed\"):","+    return ApiError(422, \"validation_failed\", message)"
+    ]]
   ],
   "stage-3/app/persistence.py":[
     [0,1,[
@@ -2327,8 +2401,8 @@ const traceHunks={
       "+        return self.seq","+","+    def wal_size(self):","+        try:","+            return os.fstat(self.wal_fd).st_size","+        except OSError:","+            return 0","+","+    def save_snapshot(self, state_dict, seq=None):","+        \"\"\"Atomically replace the snapshot and truncate the WAL.\"\"\"",
       "+        if seq is None:","+            seq = self.seq + 1","+        self.seq = seq","+        doc = {\"seq\": seq, \"state\": state_dict}","+        data = json.dumps(doc, separators=(\",\", \":\"), ensure_ascii=False).encode(\"utf-8\")","+        tmp = self.state_path + \".tmp\"","+        with open(tmp, \"wb\") as handle:","+            handle.write(data)","+            handle.flush()","+            os.fsync(handle.fileno())",
       "+        os.replace(tmp, self.state_path)","+        try:","+            dir_fd = os.open(self.data_dir, os.O_RDONLY)","+            try:","+                os.fsync(dir_fd)","+            finally:","+                os.close(dir_fd)","+        except OSError:","+            pass","+        try:",
-      "+            os.close(self.wal_fd)","+        except OSError:","+            pass","+        self._open_wal(truncate=True)","+        try:","+            os.fsync(self.wal_fd)","+        except OSError:","+            pass",
-    ]],
+      "+            os.close(self.wal_fd)","+        except OSError:","+            pass","+        self._open_wal(truncate=True)","+        try:","+            os.fsync(self.wal_fd)","+        except OSError:","+            pass"
+    ]]
   ],
   "stage-3/app/policy_runner.py":[
     [0,1,[
@@ -2379,8 +2453,8 @@ const traceHunks={
       "+            if not callable(function):","+                self._load_error = \"policy module has no build_plan or plan_upgrades\"","+                return","+            self._module = module","+            self._function = function","+        except Exception as exc:  # noqa: BLE001","+            self._load_error = str(exc)","+","+    def call(self, snapshot):","+        self._load()",
       "+        if self._module is None or self._function is None:","+            raise RuntimeError(self._load_error or \"policy module unavailable\")","+        function = self._function","+        holder = {}","+","+        def run():","+            try:","+                holder[\"value\"] = function(snapshot)","+            except BaseException as exc:  # noqa: BLE001","+                holder[\"error\"] = exc",
       "+","+        started = time.monotonic()","+        thread = threading.Thread(target=run, name=\"policy-call\", daemon=True)","+        thread.start()","+        thread.join(POLICY_WAIT_SECONDS)","+        if thread.is_alive():","+            raise TimeoutError(\"policy module exceeded the wait limit\")","+        if \"error\" in holder:","+            raise RuntimeError(str(holder[\"error\"]))","+        if time.monotonic() - started > POLICY_WAIT_SECONDS:",
-      "+            raise TimeoutError(\"policy module exceeded the wait limit\")","+        return holder.get(\"value\")",
-    ]],
+      "+            raise TimeoutError(\"policy module exceeded the wait limit\")","+        return holder.get(\"value\")"
+    ]]
   ],
   "stage-3/app/server.py":[
     [0,1,[
@@ -2394,8 +2468,8 @@ const traceHunks={
       "+    def _send(self, status, body):","+        if status == 204 or body is None:","+            self.send_response(status)","+            self.send_header(\"Content-Length\", \"0\")","+            self.end_headers()","+            return","+        data = json.dumps(body, separators=(\",\", \":\"), ensure_ascii=False).encode(\"utf-8\")","+        self.send_response(status)","+        self.send_header(\"Content-Type\", \"application/json\")","+        self.send_header(\"Content-Length\", str(len(data)))",
       "+        self.end_headers()","+        self.wfile.write(data)","+","+    def _send_html(self, status, html):","+        data = html.encode(\"utf-8\")","+        self.send_response(status)","+        self.send_header(\"Content-Type\", \"text/html; charset=utf-8\")","+        self.send_header(\"Content-Length\", str(len(data)))","+        self.end_headers()","+        self.wfile.write(data)",
       "+","+","+def main():","+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))","+    port = int(os.environ.get(\"PORT\", \"8000\"))","+    data_dir = os.environ.get(\"DATA_DIR\") or os.path.join(root, \"data\")","+    service = Service(data_dir)","+    server = ExposureHTTPServer((\"0.0.0.0\", port), ExposureHandler)","+    server.service = service","+    try:",
-      "+        server.serve_forever(poll_interval=0.2)","+    except KeyboardInterrupt:","+        pass","+    finally:","+        server.server_close()",
-    ]],
+      "+        server.serve_forever(poll_interval=0.2)","+    except KeyboardInterrupt:","+        pass","+    finally:","+        server.server_close()"
+    ]]
   ],
   "stage-3/app/state.py":[
     [0,1,[
@@ -2586,8 +2660,8 @@ const traceHunks={
       "+                idem = {\"caller\": caller_id, \"key\": key, \"path\": path,","+                        \"body_canon\": canon, \"status\": status,","+                        \"body\": copy.deepcopy(response)}","+                self._apply_idem(idem)","+            if op is not None or idem is not None:","+                self.store.append({\"op\": op, \"idem\": idem})","+                if self.store.wal_size() > Store.COMPACT_BYTES:","+                    self.store.save_snapshot(self.export_state_dict())","+            return status, response","+        except ApiError as exc:",
       "+            return exc.status, exc.body()","+        except Exception:","+            return 500, {\"error\": {\"code\": \"internal_error\", \"message\": \"internal error\"}}","+","+    def is_ops_token(self, headers):","+        with self.lock:","+            auth = headers.get(\"Authorization\")","+            if type(auth) is not str:","+                return False","+            parts = auth.split(\" \", 1)",
       "+            if len(parts) != 2 or parts[0].lower() != \"bearer\" or not parts[1]:","+                return False","+            return self.token_to_caller.get(parts[1]) == (\"ops\", None)","+","+    def _authenticate(self, headers):","+        auth = headers.get(\"Authorization\")","+        if type(auth) is not str:","+            raise ApiError(401, \"unauthenticated\", \"missing token\")","+        parts = auth.split(\" \", 1)","+        if len(parts) != 2 or parts[0].lower() != \"bearer\" or not parts[1]:",
-      "+            raise ApiError(401, \"unauthenticated\", \"missing token\")","+        caller = self.token_to_caller.get(parts[1])","+        if caller is None:","+            raise ApiError(401, \"unauthenticated\", \"unknown token\")","+        return caller",
-    ]],
+      "+            raise ApiError(401, \"unauthenticated\", \"missing token\")","+        caller = self.token_to_caller.get(parts[1])","+        if caller is None:","+            raise ApiError(401, \"unauthenticated\", \"unknown token\")","+        return caller"
+    ]]
   ],
   "stage-3/app/versions.py":[
     [0,1,[
@@ -2608,8 +2682,8 @@ const traceHunks={
       "+    if not _is_ascii(text):","+        return None","+    return _ORDERS[ecosystem](text)","+","+","+def parse_version(text):","+    \"\"\"Backward-compatible plain parser (used by old references).\"\"\"","+    return version_order(\"plain\", text)","+","+",
       "+def parse_ranges(ranges, ecosystem):","+    \"\"\"Convert raw ranges into (introduced_order|None, fixed_order|None) pairs.\"\"\"","+    out = []","+    for item in ranges:","+        intro = item[\"introduced\"]","+        fixed = item[\"fixed\"]","+        out.append((","+            version_order(ecosystem, intro) if intro is not None else None,","+            version_order(ecosystem, fixed) if fixed is not None else None,","+        ))",
       "+    return out","+","+","+def in_range(order_value, parsed_range):","+    intro, fixed = parsed_range","+    if intro is not None and order_value < intro:","+        return False","+    if fixed is not None and order_value >= fixed:","+        return False","+    return True",
-      "+","+","+def in_ranges(order_value, parsed_ranges):","+    for parsed in parsed_ranges:","+        if in_range(order_value, parsed):","+            return True","+    return False",
-    ]],
+      "+","+","+def in_ranges(order_value, parsed_ranges):","+    for parsed in parsed_ranges:","+        if in_range(order_value, parsed):","+            return True","+    return False"
+    ]]
   ],
   "stage-3/policy.py":[
     [0,1,[
@@ -2675,8 +2749,8 @@ const traceHunks={
       "+            eco, package = _split_key(key)","+            cur_o = _order(eco, dep[\"packages\"][key])","+            cand = [(_order(eco, v), v) for v in st.targets.get(key, ())","+                    if _order(eco, v) > cur_o]","+            if not cand:","+                continue","+            advs = st.advisories_by_key.get(key, ())","+            chosen = None","+            for tv, text in reversed(cand):","+                if all(_inside(cur_o, adv[\"ranges\"])",
       "+                       or not _inside(tv, adv[\"ranges\"]) for adv in advs):","+                    chosen = (tv, text)","+                    break","+            if chosen is None:","+                continue","+            tv, text = chosen","+            if eco != \"plain\" and key in chosen_groups:","+                gtv, gtext = chosen_groups[key]","+                if gtv > cur_o and all(","+                        _inside(cur_o, adv[\"ranges\"])",
       "+                        or not _inside(gtv, adv[\"ranges\"]) for adv in advs):","+                    chosen_units[(dep_id, key)] = {","+                        \"deployment_id\": dep_id, \"ecosystem\": eco,","+                        \"package\": package, \"version\": gtext}","+                    continue","+            chosen_units[(dep_id, key)] = {","+                \"deployment_id\": dep_id, \"ecosystem\": eco,","+                \"package\": package, \"version\": text}","+            if eco != \"plain\":","+                chosen_groups[key] = (tv, text)",
-      "+            cost += 1","+","+","+plan_upgrades = build_plan",
-    ]],
+      "+            cost += 1","+","+","+plan_upgrades = build_plan"
+    ]]
   ],
   "stage-3/selftest.py":[
     [0,1,[
@@ -2725,14 +2799,14 @@ const traceHunks={
       "+        # still run 1.9 as scans not carried out; day 8 windowed) -> 2.1","+        status, body = c.post(‹masked›, ‹masked›, {‹masked›: ‹masked›, ‹masked›: ‹masked›}, h.key())","+        check(status == ‹masked›, f\"plan after restart {status} {body}\")","+        check(all(u[‹masked›] == ‹masked› for u in body[‹masked›][‹masked›]","+                  if u[‹masked›] == ‹masked› and u[‹masked›] == ‹masked›),","+              f\"yank persisted {body}\")","+        # stage2 export/import roundtrip","+        doc = c.get(‹masked›)[‹masked›]","+        check(doc[‹masked›] == ‹masked›, ‹masked›)","+        h2 = Harness()",
       "+        try:","+            st, _ = h2.client.request(‹masked›, ‹masked›, body=doc)","+            check(st == ‹masked›, ‹masked›)","+            check(h2.client.get(‹masked›)[‹masked›][‹masked›] == doc[‹masked›],","+                  ‹masked›)","+            st, _ = h2.client.request(‹masked›, ‹masked›, body=doc)","+            check(st == ‹masked›, ‹masked›)","+        finally:","+            h2.close()","+        # invalid import unchanged",
       "+        bad = json.loads(json.dumps(doc))","+        bad[‹masked›][‹masked›] = ‹masked›","+        st, _ = c.request(‹masked›, ‹masked›, body=bad)","+        check(st == ‹masked›, ‹masked›)","+        print(‹masked›)","+    finally:","+        h.close()","+","+","+if __name__ == ‹masked›:",
-      "+    run()",
-    ]],
+      "+    run()"
+    ]]
   ],
   "stage-3/serve.py":[
     [0,1,[
       "+#!/usr/bin/env python3","+\"\"\"Start the Exposure stage 1 service.\"\"\"","+","+import os","+import sys","+","+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))","+","+from app.server import main  # noqa: E402","+",
-      "+if __name__ == \"__main__\":","+    main()",
-    ]],
+      "+if __name__ == \"__main__\":","+    main()"
+    ]]
   ],
   "stage-3/test_policy_interface.py":[
     [0,1,[
@@ -2813,9 +2887,9 @@ const traceHunks={
       "+                              likelihood=rng.randint(‹masked›, ‹masked›)))","+    for d in deployments[:‹masked›]:","+        eco, pkg, running = d[‹masked›][‹masked›][‹masked›], \\","+            d[‹masked›][‹masked›][‹masked›], d[‹masked›][‹masked›][‹masked›]","+        for a in advisories:","+            if a[‹masked›] == eco and a[‹masked›] == pkg:","+                open_exposures.append(exp(d[‹masked›], a[‹masked›],","+                                          eco, pkg, running, fix_by=‹masked›))","+                break","+    snap = {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,",
       "+            ‹masked›: deployments, ‹masked›: releases,","+            ‹masked›: advisories, ‹masked›: open_exposures}","+    t0 = time.perf_counter()","+    plan = POLICY.build_plan(snap)","+    elapsed_ms = (time.perf_counter() - t0) * ‹masked›","+    check_plan(snap, plan)","+    assert elapsed_ms < ‹masked›, f\"decision took {elapsed_ms:.1f} ms\"","+","+","+def main():",
       "+    passed = ‹masked›","+    for fn in TESTS:","+        try:","+            fn()","+        except Exception as exc:  # noqa: BLE001","+            print(f\"FAIL {fn.__name__}: {exc}\")","+        else:","+            passed += ‹masked›","+            print(f\"ok   {fn.__name__}\")","+    print(f\"passed {passed}/{len(TESTS)}\")",
-      "+    return ‹masked› if passed == len(TESTS) else ‹masked›","+","+","+if __name__ == ‹masked›:","+    raise SystemExit(main())",
-    ]],
-  ],
+      "+    return ‹masked› if passed == len(TESTS) else ‹masked›","+","+","+if __name__ == ‹masked›:","+    raise SystemExit(main())"
+    ]]
+  ]
 },
 "26f973472b082e2878f52b3ab6ee42d07b4c570f":{
   "factory/ledger-3.md":[
@@ -2823,17 +2897,17 @@ const traceHunks={
       "+# Stage ledger","+","+## Stage","+3","+","+## Stage started: 2026-12-21T04:15:50Z","+","+## Objective: yes","+","+## Requirements",
       "+- [ ] R1: release `requires` (up to 10, other package same ecosystem, range); release record always shows `requires`, `[]` when none; validation (§Requirements) — Builder — pending","+- [ ] R2: requires/holds, top-level packages, exposure `via` list in package order without repeats, empty when none (§Top-level packages) — Builder — pending","+- [ ] R3: plans: rule 3 extended so requirements of and on upgraded packages hold after a deployment's upgrades together; rule 4 replaced by same-deployment closing sets (§Plans) — Builder/Optimizer — pending","+- [ ] R4: `as_of` on GET /exposures and GET /summary: end-of-day state (version/via then, exploited/overdue as of day, summary day=as_of, weights on that day); validation 0..highest day after limit/after (§Reading the past) — Builder — pending","+- [ ] R5: `as_of` on GET /deployments/{id}: criticality, windows, latest scan up to day, last_scan_day (§Reading the past) — Builder — pending","+- [ ] R6: POST /_test/import accepts stage-2 export (requires nothing, ecosystems kept, prior responses repeated); as_of >= highest recorded day else 422 (§Upgrades) — Builder — pending","+- [ ] R7: stage-1 and stage-2 requirements continue to apply (§ stage-3 header) — Builder — pending","+- [ ] R8: policy beats the stage-3 starting policy on held quarters with its own fresh seeds — Optimizer — pending","+- [ ] R9: Verifier ACCEPT on a BUILD sha — Verifier — pending","+- [ ] R10: Evaluator PASS on objective, latency and consistency gates — Evaluator — pending",
       "+","+## Decisions","+- Opened stage 3: copied `stage-2/` to `stage-3/` (commit d9af9f1) and posted ASSIGN parts 1/4..4/4 (rendered TASK.md + stage-3 spec) to Builder, Optimizer, Verifier, Evaluator with `Objective: yes`.","+[redacted · local session diagnostic]","+","+## Current sha","+none","+","+## Expected next record","+CONTRACT from all four",
-      "+","+## Fix rounds used","+0","+","+## Outcome","+open",
-    ]],
-  ],
+      "+","+## Fix rounds used","+0","+","+## Outcome","+open"
+    ]]
+  ]
 },
 "4619e5f6654f4eb60f00cea8907b56160eb7f4ae":{
   "stage-3/INTERFACE.md":[
     [1,1,[
-      "-# Stage 2 interface (Builder <-> Optimizer)","+# Stage 3 interface (Builder <-> Optimizer)"," ","-Policy module: `stage-2/policy.py` (owned by Optimizer).","-Interface tests: `stage-2/test_policy_interface.py` (owned by Optimizer).","-Everything else under `stage-2/` is owned by Builder.","+Policy module: `stage-3/policy.py` (owned by Optimizer).","+Interface tests: `stage-3/test_policy_interface.py` (owned by Optimizer).","+Everything else under `stage-3/` is owned by Builder."," ",
+      "-# Stage 2 interface (Builder <-> Optimizer)","+# Stage 3 interface (Builder <-> Optimizer)"," ","-Policy module: `stage-2/policy.py` (owned by Optimizer).","-Interface tests: `stage-2/test_policy_interface.py` (owned by Optimizer).","-Everything else under `stage-2/` is owned by Builder.","+Policy module: `stage-3/policy.py` (owned by Optimizer).","+Interface tests: `stage-3/test_policy_interface.py` (owned by Optimizer).","+Everything else under `stage-3/` is owned by Builder."," "
     ]],
     [9,9,[
-      " ```python","-# stage-2/policy.py","+# stage-3/policy.py"," def plan_upgrades(snapshot: dict) -> list[dict]: ...",
+      " ```python","-# stage-2/policy.py","+# stage-3/policy.py"," def plan_upgrades(snapshot: dict) -> list[dict]: ..."
     ]],
     [14,14,[
       " ","-Synchronous, pure, stdlib only, deterministic, no I/O or network. Called at most once per","-accepted new `POST /plans`, after body/idempotency/stale checks. Must return within","-`snapshot[\"budget_ms\"]` ms (service stops waiting at 500 ms and uses the fallback).","-","-## Input snapshot (fresh copy, JSON-serialisable)","-","-The stage-1 snapshot fields are kept and extended with ecosystems, yanks, freezes and the","-slot-sharing rule:","-",
@@ -2848,72 +2922,72 @@ const traceHunks={
       "+  package; `frozen`/`frozen_deployments` describe freezes on plan day; yanked status is on","+  releases/yanks."," ","-```json","-{\"deployment_id\": \"d1\", \"ecosystem\": \"heron\", \"package\": \"libz\", \"version\": \"2.0\"}","-```","+The service may add further derived fields the Optimizer asks for in CONTRACT.","+","+## Returns"," ",
       "-Rules the service validates (spec §1 rules 3-4 as amended by stage 2):","-- not frozen on `day`; `windows` include `day mod 7`; package (ecosystem+name) is installed","-  with a running version; target is a released, not-yanked version (same version by the","-  ecosystem order) strictly newer than the running one; at most one upgrade per","-  `(deployment_id, ecosystem, package)`;","-- slot cost: one slot per distinct `(ecosystem, package, version-as-released)` for","-  non-plain ecosystems, one slot per upgrade for `plain`; total cost <= `slots`;","-- when total cost < `slots`, no further legal exposure-closing upgrade may exist.","-- Canonical return order (Optimizer CONTRACT): `deployment_id`, then `ecosystem`, `package`.","+JSON list of upgrades, each exactly",
       "+`{\"deployment_id\": str, \"ecosystem\": str, \"package\": str, \"version\": str}`.","+Version text is the released spelling (never yanked); deterministic order by","+`deployment_id`, then `ecosystem`, then `package` (contract; service echoes returned order).","+","+Service validates stage-3 rule 3 and rule 4:","+- Deployment not frozen on plan day, windows include day mod 7, package installed, target","+  released and not yanked, strictly newer in ecosystem order, at most one upgrade per","+  `(deployment_id, ecosystem, package)`, slot cost <= `slots` (shared non-plain","+  `(ecosystem, package, target version)` group = one slot; each plain upgrade = one slot).","+- Requirements: for each deployment, apply all its plan upgrades together; every",
-      "+  requirement listed by an upgraded package's new release and every requirement on an","+  upgraded package (from any run package's final release) must hold (required package run","+  at final version inside the range).","+- Rule 4: if slot cost < `slots`, no set of upgrades of one deployment which rule 3 allows","+  to be added to the plan together (slot budget, at most one per package, non-frozen","+  windowed release targets, requirement consistency) would close an open exposure of that","+  deployment."," ",
+      "+  requirement listed by an upgraded package's new release and every requirement on an","+  upgraded package (from any run package's final release) must hold (required package run","+  at final version inside the range).","+- Rule 4: if slot cost < `slots`, no set of upgrades of one deployment which rule 3 allows","+  to be added to the plan together (slot budget, at most one per package, non-frozen","+  windowed release targets, requirement consistency) would close an open exposure of that","+  deployment."," "
     ]],
     [105,60,[
       " ","-The stage-2 starting policy (stage-1 §14 with ecosystem versions, shared slots, no frozen","-deployment and no yanked release) implemented in `stage-2/app/reference_policy.py` /","-`policy_runner.py`. Used when the switch is `reference`, or when the module raises, exceeds","-the wait, or returns a malformed/illegal plan.","+The stage-3 starting policy: stage-2 starting policy walk, but an upgrade is added only when","+rule 3 allows it in the plan; target is the oldest closing non-yanked release rule 3 allows;","+walk restarts after each added upgrade. When a walk adds nothing, take the first ranked","+exposure whose deployment can be closed by a set of upgrades rule 3 allows together, add a","+set with the fewest upgrades, and walk again; stop when none. Implemented in",
-      "+`stage-3/app/policy_runner.py`. Used when switch is `reference`, or module raises, times","+out, or returns a malformed/illegal plan."," ",
+      "+`stage-3/app/policy_runner.py`. Used when switch is `reference`, or module raises, times","+out, or returns a malformed/illegal plan."," "
     ]],
     [112,70,[
-      " ","-`POLICY_SWITCH` in `stage-2/app/config.py`; values `\"reference\"` or `\"optimized\"`.","+`POLICY_SWITCH` in `stage-3/app/config.py`; values `\"reference\"` or `\"optimized\"`."," ",
+      " ","-`POLICY_SWITCH` in `stage-2/app/config.py`; values `\"reference\"` or `\"optimized\"`.","+`POLICY_SWITCH` in `stage-3/app/config.py`; values `\"reference\"` or `\"optimized\"`."," "
     ]],
     [116,74,[
-      " ","-- Builder: `stage-2/Dockerfile`, `stage-2/RUN.md`, `stage-2/serve.py`, `stage-2/app/**`,","-  `stage-2/selftest.py`","-- Optimizer: `stage-2/policy.py`, `stage-2/test_policy_interface.py`","+- Builder: `stage-3/Dockerfile`, `stage-3/RUN.md`, `stage-3/serve.py`, `stage-3/app/**`,","+  `stage-3/selftest.py`","+- Optimizer: `stage-3/policy.py`, `stage-3/test_policy_interface.py`",
-    ]],
-  ],
+      " ","-- Builder: `stage-2/Dockerfile`, `stage-2/RUN.md`, `stage-2/serve.py`, `stage-2/app/**`,","-  `stage-2/selftest.py`","-- Optimizer: `stage-2/policy.py`, `stage-2/test_policy_interface.py`","+- Builder: `stage-3/Dockerfile`, `stage-3/RUN.md`, `stage-3/serve.py`, `stage-3/app/**`,","+  `stage-3/selftest.py`","+- Optimizer: `stage-3/policy.py`, `stage-3/test_policy_interface.py`"
+    ]]
+  ]
 },
 "91eafed5c28f53501b152e0a13a16e92092ca611":{
   "factory/ledger-3.md":[
     [24,24,[
-      " [redacted · local session diagnostic]","+- Received CONTRACTs: Optimizer 04:16:49Z, Evaluator 04:17:48Z, Builder 04:18:43Z, Verifier 04:21:04Z (all UTC). Optimization box from Optimizer's CONTRACT: 75 min ends 05:31:49Z, +10 min handoff grace 05:41:49Z. Builder's interface contract commit 4619e5f. — `next` = WAIT_BUILD waiting for the first BUILD."," ",
+      " [redacted · local session diagnostic]","+- Received CONTRACTs: Optimizer 04:16:49Z, Evaluator 04:17:48Z, Builder 04:18:43Z, Verifier 04:21:04Z (all UTC). Optimization box from Optimizer's CONTRACT: 75 min ends 05:31:49Z, +10 min handoff grace 05:41:49Z. Builder's interface contract commit 4619e5f. — `next` = WAIT_BUILD waiting for the first BUILD."," "
     ]],
     [29,30,[
-      " ## Expected next record","-CONTRACT from all four","+BUILD from Builder"," ",
-    ]],
-  ],
+      " ## Expected next record","-CONTRACT from all four","+BUILD from Builder"," "
+    ]]
+  ]
 },
 "b09fb485c3e08608578086895e4884037a899cb2":{
   "stage-3/RUN.md":[
     [1,1,[
-      "-# Exposure stage 2 - build and run","+# Exposure stage 3 - build and run"," ",
+      "-# Exposure stage 2 - build and run","+# Exposure stage 3 - build and run"," "
     ]],
     [5,5,[
-      " ```sh","-docker build -t exposure-stage2 stage-2","+docker build -t exposure-stage3 stage-3"," ```",
+      " ```sh","-docker build -t exposure-stage2 stage-2","+docker build -t exposure-stage3 stage-3"," ```"
     ]],
     [13,13,[
-      " ```sh","-docker run --rm -p 8000:8000 -e PORT=8000 exposure-stage2","+docker run --rm -p 8000:8000 -e PORT=8000 exposure-stage3"," ```",
+      " ```sh","-docker run --rm -p 8000:8000 -e PORT=8000 exposure-stage2","+docker run --rm -p 8000:8000 -e PORT=8000 exposure-stage3"," ```"
     ]],
     [26,26,[
-      " ```sh","-PORT=8000 DATA_DIR=./data python3 stage-2/serve.py","+PORT=8000 DATA_DIR=./data python3 stage-3/serve.py"," ```"," ","-Policy switch: `stage-2/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`.","+Policy switch: `stage-3/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`.",
-    ]],
+      " ```sh","-PORT=8000 DATA_DIR=./data python3 stage-2/serve.py","+PORT=8000 DATA_DIR=./data python3 stage-3/serve.py"," ```"," ","-Policy switch: `stage-2/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`.","+Policy switch: `stage-3/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`."
+    ]]
   ],
   "stage-3/app/config.py":[
     [7,7,[
-      " ","-POLICY_SWITCH = \"optimized\"","+POLICY_SWITCH = \"reference\"",
-    ]],
+      " ","-POLICY_SWITCH = \"optimized\"","+POLICY_SWITCH = \"reference\""
+    ]]
   ],
   "stage-3/app/policy_runner.py":[
     [1,1,[
-      "-\"\"\"Policy snapshot, stage-2 starting policy, optimized-plan validation and invocation.\"\"\"","+\"\"\"Policy snapshot, stage-3 starting policy, optimized-plan validation and invocation.\"\"\""," ","+import heapq"," import importlib.util",
+      "-\"\"\"Policy snapshot, stage-2 starting policy, optimized-plan validation and invocation.\"\"\"","+\"\"\"Policy snapshot, stage-3 starting policy, optimized-plan validation and invocation.\"\"\""," ","+import heapq"," import importlib.util"
     ]],
     [8,9,[
-      " ","-from .versions import ECOSYSTEM_SET, in_ranges, version_order","+from .versions import ECOSYSTEM_SET, in_range, in_ranges, version_order"," ",
+      " ","-from .versions import ECOSYSTEM_SET, in_ranges, version_order","+from .versions import ECOSYSTEM_SET, in_range, in_ranges, version_order"," "
     ]],
     [30,31,[
       " ","-class PlanContext:","-    \"\"\"Per-request caches for ecosystem orders and the oldest closing release.\"\"\"","+def _requires_copy(requires):","+    return [{\"package\": r[\"package\"],","+             \"range\": {\"introduced\": r[\"range\"][\"introduced\"],","+                       \"fixed\": r[\"range\"][\"fixed\"]}} for r in requires]","+"," ","+class PlanContext:",
-      "     def __init__(self, svc, day):",
+      "     def __init__(self, svc, day):"
     ]],
     [166,171,[
-      " def build_snapshot(svc, day, slots):","-    \"\"\"Fresh JSON-serialisable snapshot handed to the stage-2 policy module.\"\"\"","+    \"\"\"Fresh JSON-serialisable snapshot handed to the stage-3 policy module.\"\"\"","     frozen = svc.frozen_set(day)",
+      " def build_snapshot(svc, day, slots):","-    \"\"\"Fresh JSON-serialisable snapshot handed to the stage-2 policy module.\"\"\"","+    \"\"\"Fresh JSON-serialisable snapshot handed to the stage-3 policy module.\"\"\"","     frozen = svc.frozen_set(day)"
     ]],
     [193,198,[
-      "             \"yanked_day\": entry[\"yanked_day\"],","+            \"requires\": _requires_copy(entry[\"requires\"]),","         })",
+      "             \"yanked_day\": entry[\"yanked_day\"],","+            \"requires\": _requires_copy(entry[\"requires\"]),","         })"
     ]],
     [200,206,[
-      "                          \"yanked\": entry[\"yanked_day\"] is not None,","-                         \"yanked_day\": entry[\"yanked_day\"]})","+                         \"yanked_day\": entry[\"yanked_day\"],","+                         \"requires\": _requires_copy(entry[\"requires\"])})","         releases_by_package[f\"{key[0]}/{key[1]}\"] = rows",
+      "                          \"yanked\": entry[\"yanked_day\"] is not None,","-                         \"yanked_day\": entry[\"yanked_day\"]})","+                         \"yanked_day\": entry[\"yanked_day\"],","+                         \"requires\": _requires_copy(entry[\"requires\"])})","         releases_by_package[f\"{key[0]}/{key[1]}\"] = rows"
     ]],
     [219,226,[
-      "             \"version\": exp[\"version\"],","+            \"via\": list(exp.get(\"via\", [])),","             \"opened_day\": exp[\"opened_day\"],",
+      "             \"version\": exp[\"version\"],","+            \"via\": list(exp.get(\"via\", [])),","             \"opened_day\": exp[\"opened_day\"],"
     ]],
     [268,276,[
       " ","+# ---- stage-3 requirements, slots and rule 4 --------------------------------------------","+","+def build_plan_info(svc, plan_upgrades, context):","+    done = set()","+    by_dep = {}","+    groups = set()","+    plain = 0","+    for upgrade in plan_upgrades:","+        dep_id = upgrade[\"deployment_id\"]",
@@ -2941,14 +3015,14 @@ const traceHunks={
       "+        for upgrade in plan_upgrades or []:","+            self.add(upgrade)","+","+    def cost(self):","+        return self.plain + len(self.groups)","+","+    def can_add_cost(self, upgrade):","+        if upgrade[\"ecosystem\"] == \"plain\":","+            return self.cost() + 1","+        group = (upgrade[\"ecosystem\"], upgrade[\"package\"],",
       "+                 self.context.order(upgrade[\"ecosystem\"], upgrade[\"version\"]))","+        return self.cost() + (0 if group in self.groups else 1)","+","+    def add(self, upgrade):","+        self.upgrades.append(upgrade)","+        key = (upgrade[\"ecosystem\"], upgrade[\"package\"])","+        self.done.add((upgrade[\"deployment_id\"], key))","+        self.by_dep.setdefault(upgrade[\"deployment_id\"], []).append(upgrade)","+        if upgrade[\"ecosystem\"] == \"plain\":","+            self.plain += 1",
       "+        else:","+            self.groups.add((upgrade[\"ecosystem\"], upgrade[\"package\"],","+                             self.context.order(upgrade[\"ecosystem\"],","+                                                upgrade[\"version\"])))","+","+    def info(self):","+        return {\"done\": set(self.done), \"by_dep\": self.by_dep,","+                \"groups\": self.groups, \"plain\": self.plain,","+                \"cost\": self.plain + len(self.groups)}","+",
-      "+"," def compute_reference_plan(svc, day, slots, context=None):","-    \"\"\"Stage-2 starting policy: stage-1 §14 with ecosystems, shared slots, freezes, yanks.\"\"\"","+    \"\"\"Stage-3 starting policy.\"\"\"","     if slots <= 0:",
+      "+"," def compute_reference_plan(svc, day, slots, context=None):","-    \"\"\"Stage-2 starting policy: stage-1 §14 with ecosystems, shared slots, freezes, yanks.\"\"\"","+    \"\"\"Stage-3 starting policy.\"\"\"","     if slots <= 0:"
     ]],
     [293,551,[
       "     candidates.sort(key=lambda item: (item[0], item[1], item[2]))","-    planned_pairs = set()","-    planned_groups = set()","-    plain_count = 0","-    upgrades = []","+    state = _PlanState(svc, slots, context)","+","+    meta = []","+    candidates_by_dep = {}","+    group_candidates = {}",
-      "     for _neg_weight, dep_id, advisory_id, ecosystem, package in candidates:","-        pair = (dep_id, ecosystem, package)","-        if pair in planned_pairs:","-            continue","+        key = (ecosystem, package)","         dep = svc.deployments[dep_id]","-        package_key = (ecosystem, package)","-        running_text = dep[\"packages\"].get(package_key)","+        running_text = dep[\"packages\"].get(key)","         if running_text is None:",
+      "     for _neg_weight, dep_id, advisory_id, ecosystem, package in candidates:","-        pair = (dep_id, ecosystem, package)","-        if pair in planned_pairs:","-            continue","+        key = (ecosystem, package)","         dep = svc.deployments[dep_id]","-        package_key = (ecosystem, package)","-        running_text = dep[\"packages\"].get(package_key)","+        running_text = dep[\"packages\"].get(key)","         if running_text is None:"
     ]],
     [310,566,[
-      "         ranges = svc.ranges_parsed[advisory_id]","-        current_cost = plain_count + len(planned_groups)","-        chosen = None","-        for order_value, entry in svc.releases_sorted.get(package_key, ()):","+        closing = []","+        for order_value, entry in svc.releases_sorted.get(key, ()):","             if order_value <= running_order:",
+      "         ranges = svc.ranges_parsed[advisory_id]","-        current_cost = plain_count + len(planned_groups)","-        chosen = None","-        for order_value, entry in svc.releases_sorted.get(package_key, ()):","+        closing = []","+        for order_value, entry in svc.releases_sorted.get(key, ()):","             if order_value <= running_order:"
     ]],
     [319,574,[
       "                 continue","-            if ecosystem == \"plain\":","-                added = 1","-            else:","-                added = 0 if (ecosystem, package, order_value) in planned_groups else 1","-            if current_cost + added <= slots:","-                chosen = (entry[\"version\"], order_value)","-                break","-        if chosen is None:","+            closing.append((order_value, entry[\"version\"]))",
@@ -2962,71 +3036,71 @@ const traceHunks={
       "+            dirty[index] = False","+            info = meta[index]","+            if info[\"pair\"] in state.done:","+                continue","+            upgrade = try_candidate(info)","+            if upgrade is not None:","+                add_and_mark(upgrade)","+                return True","+        return False","+",
       "+    while True:","+        while single_walk():","+            pass","+        added_set = False","+        info_plan = state.info()","+        for info in meta:","+            dep_id = info[\"dep_id\"]","+            if info[\"pair\"] in state.done:","+                continue","+            exposure = svc.exposures_open.get((dep_id, info[\"advisory_id\"]))",
       "+            if exposure is None:","+                continue","+            extras = find_closing_set(svc, state.upgrades, slots, day, dep_id,","+                                      exposure, context, minimal=True,","+                                      plan_info=info_plan)","+            if extras:","+                for upgrade in extras:","+                    add_and_mark(upgrade)","+                added_set = True","+                break",
-      "+        if not added_set:","+            break","+    return state.upgrades"," ",
+      "+        if not added_set:","+            break","+    return state.upgrades"," "
     ]],
     [340,672,[
-      " def validate_policy_result(svc, upgrades, day, slots, context=None):","-    \"\"\"Return True when `upgrades` satisfies stage-2 rules 3 and 4 for `day`/`slots`.\"\"\"","+    \"\"\"Return True when `upgrades` satisfies stage-3 rule 3 and rule 4.\"\"\"","     if type(upgrades) is not list:",
+      " def validate_policy_result(svc, upgrades, day, slots, context=None):","-    \"\"\"Return True when `upgrades` satisfies stage-2 rules 3 and 4 for `day`/`slots`.\"\"\"","+    \"\"\"Return True when `upgrades` satisfies stage-3 rule 3 and rule 4.\"\"\"","     if type(upgrades) is not list:"
     ]],
     [350,682,[
-      "     plain_count = 0","+    by_dep = {}","     for upgrade in upgrades:",
+      "     plain_count = 0","+    by_dep = {}","     for upgrade in upgrades:"
     ]],
     [391,724,[
-      "         pairs.add(pair)","+        by_dep.setdefault(dep_id, []).append(upgrade)","         if ecosystem == \"plain\":",
+      "         pairs.add(pair)","+        by_dep.setdefault(dep_id, []).append(upgrade)","         if ecosystem == \"plain\":"
     ]],
     [398,732,[
-      "         return False","+    for dep_id, dep_upgrades in by_dep.items():","+        if requirement_problem_dep(svc, dep_id, dep_upgrades, [], context) is not None:","+            return False","     if cost < slots:","+        plan_info = build_plan_info(svc, upgrades, context)","         for exp in svc.exposures_open.values():",
+      "         return False","+    for dep_id, dep_upgrades in by_dep.items():","+        if requirement_problem_dep(svc, dep_id, dep_upgrades, [], context) is not None:","+            return False","     if cost < slots:","+        plan_info = build_plan_info(svc, upgrades, context)","         for exp in svc.exposures_open.values():"
     ]],
     [406,744,[
       "                 continue","-            ecosystem = exp[\"ecosystem\"]","-            package = exp[\"package\"]","-            if (dep_id, ecosystem, package) in pairs:","+            key = (exp[\"ecosystem\"], exp[\"package\"])","+            if (dep_id, exp[\"ecosystem\"], exp[\"package\"]) in pairs:","                 continue","-            package_key = (ecosystem, package)","-            running_text = dep[\"packages\"].get(package_key, exp[\"version\"])","-            if context.oldest_closer(ecosystem, package, running_text,",
-      "-                                     exp[\"advisory_id\"]) is not None:","+            if find_closing_set(svc, upgrades, slots, day, dep_id, exp, context,","+                                minimal=False, plan_info=plan_info) is not None:","                 return False",
+      "-                                     exp[\"advisory_id\"]) is not None:","+            if find_closing_set(svc, upgrades, slots, day, dep_id, exp, context,","+                                minimal=False, plan_info=plan_info) is not None:","                 return False"
     ]],
     [433,768,[
       "                 return","-            spec = importlib.util.spec_from_file_location(\"exposure_policy_s2\", POLICY_PATH)","+            spec = importlib.util.spec_from_file_location(\"exposure_policy_s3\", POLICY_PATH)","             module = importlib.util.module_from_spec(spec)","-            sys.modules[\"exposure_policy_s2\"] = module","+            sys.modules[\"exposure_policy_s3\"] = module","             spec.loader.exec_module(module)","-            function = getattr(module, \"build_plan\", None)","+            function = getattr(module, \"plan_upgrades\", None)","             if not callable(function):",
-      "-                function = getattr(module, \"plan_upgrades\", None)","+                function = getattr(module, \"build_plan\", None)","             if not callable(function):","-                self._load_error = \"policy module has no build_plan or plan_upgrades\"","+                self._load_error = \"policy module has no plan_upgrades or build_plan\"","                 return",
-    ]],
+      "-                function = getattr(module, \"plan_upgrades\", None)","+                function = getattr(module, \"build_plan\", None)","             if not callable(function):","-                self._load_error = \"policy module has no build_plan or plan_upgrades\"","+                self._load_error = \"policy module has no plan_upgrades or build_plan\"","                 return"
+    ]]
   ],
   "stage-3/app/state.py":[
     [14,14,[
-      "                             compute_reference_plan, _advisory_view,","-                            validate_policy_result)","+                            _requires_copy, validate_policy_result)"," from .versions import (ECOSYSTEM_SET, in_ranges, parse_ranges, version_order)",
+      "                             compute_reference_plan, _advisory_view,","-                            validate_policy_result)","+                            _requires_copy, validate_policy_result)"," from .versions import (ECOSYSTEM_SET, in_ranges, parse_ranges, version_order)"
     ]],
     [20,20,[
-      " ","-STATE_KEYS = (","+STATE2_KEYS = (","     \"accepted_day\", \"teams\", \"feed_token\", \"scanner_token\", \"ops_token\",",
+      " ","-STATE_KEYS = (","+STATE2_KEYS = (","     \"accepted_day\", \"teams\", \"feed_token\", \"scanner_token\", \"ops_token\","
     ]],
     [26,26,[
-      " ","+STATE_KEYS = STATE2_KEYS + (\"as_of_min\", \"as_of_base\", \"as_of_history\")","+"," S1_STATE_KEYS = (",
+      " ","+STATE_KEYS = STATE2_KEYS + (\"as_of_min\", \"as_of_base\", \"as_of_history\")","+"," S1_STATE_KEYS = ("
     ]],
     [207,209,[
       " ","+def _check_requires(value, ecosystem, own_package):","+    \"\"\"Validate and normalize a release's `requires` list.\"\"\"","+    if type(value) is not list or len(value) > 10:","+        validation_failed(\"invalid requires\")","+    out = []","+    seen = set()","+    for item in value:","+        _check_object(item, (\"package\", \"range\"))","+        _check_package(item[\"package\"])",
       "+        if item[\"package\"] == own_package:","+            validation_failed(\"a release cannot require itself\")","+        if item[\"package\"] in seen:","+            validation_failed(\"duplicate requirement package\")","+        seen.add(item[\"package\"])","+        parsed = _check_ranges([item[\"range\"]], ecosystem)","+        out.append({\"package\": item[\"package\"], \"range\": parsed[0]})","+    return out","+","+",
-      " def validate_body(route, body):","     if route == \"releases\":","-        _check_object(body, (\"package\", \"version\", \"day\"), (\"ecosystem\",))","+        _check_object(body, (\"package\", \"version\", \"day\"), (\"ecosystem\", \"requires\"))","         ecosystem = _ecosystem_of(body)",
+      " def validate_body(route, body):","     if route == \"releases\":","-        _check_object(body, (\"package\", \"version\", \"day\"), (\"ecosystem\",))","+        _check_object(body, (\"package\", \"version\", \"day\"), (\"ecosystem\", \"requires\"))","         ecosystem = _ecosystem_of(body)"
     ]],
     [214,235,[
-      "         _check_day(body[\"day\"])","+        if \"requires\" in body:","+            _check_requires(body[\"requires\"], ecosystem, body[\"package\"])","     elif route == \"advisories\":",
+      "         _check_day(body[\"day\"])","+        if \"requires\" in body:","+            _check_requires(body[\"requires\"], ecosystem, body[\"package\"])","     elif route == \"advisories\":"
     ]],
     [289,312,[
-      " ","-def _parse_query(query):","+def _parse_day_param(raw):","+    if re.fullmatch(r\"[0-9]+\", raw) is None:","+        validation_failed(\"invalid as_of\")","+    return int(raw)","+","+","+def _parse_exposures_query(query, accepted_day, as_of_min):","     from urllib.parse import parse_qs",
+      " ","-def _parse_query(query):","+def _parse_day_param(raw):","+    if re.fullmatch(r\"[0-9]+\", raw) is None:","+        validation_failed(\"invalid as_of\")","+    return int(raw)","+","+","+def _parse_exposures_query(query, accepted_day, as_of_min):","     from urllib.parse import parse_qs"
     ]],
     [294,323,[
-      "     for key, values in parsed.items():","-        if key not in (\"deployment_id\", \"limit\", \"after\", \"ecosystem\"):","+        if key not in (\"deployment_id\", \"limit\", \"after\", \"ecosystem\", \"as_of\"):","             validation_failed(\"unknown query parameter\")",
+      "     for key, values in parsed.items():","-        if key not in (\"deployment_id\", \"limit\", \"after\", \"ecosystem\"):","+        if key not in (\"deployment_id\", \"limit\", \"after\", \"ecosystem\", \"as_of\"):","             validation_failed(\"unknown query parameter\")"
     ]],
     [316,345,[
-      "         out[\"after\"] = (parts[0], parts[1])","+    if \"as_of\" in out:","+        as_of = _parse_day_param(out[\"as_of\"])","+        if as_of < as_of_min or as_of > accepted_day:","+            validation_failed(\"invalid as_of\")","+        out[\"as_of\"] = as_of","     if \"ecosystem\" in out:",
+      "         out[\"after\"] = (parts[0], parts[1])","+    if \"as_of\" in out:","+        as_of = _parse_day_param(out[\"as_of\"])","+        if as_of < as_of_min or as_of > accepted_day:","+            validation_failed(\"invalid as_of\")","+        out[\"as_of\"] = as_of","     if \"ecosystem\" in out:"
     ]],
     [322,356,[
       " ","+def _parse_as_of_only_query(query, accepted_day, as_of_min):","+    from urllib.parse import parse_qs","+    parsed = parse_qs(query, keep_blank_values=True)","+    out = {\"as_of\": None}","+    for key, values in parsed.items():","+        if key != \"as_of\":","+            validation_failed(\"unknown query parameter\")","+        if len(values) != 1:","+            validation_failed(\"repeated query parameter\")",
-      "+        as_of = _parse_day_param(values[0])","+        if as_of < as_of_min or as_of > accepted_day:","+            validation_failed(\"invalid as_of\")","+        out[\"as_of\"] = as_of","+    return out","+","+"," # ---- state snapshots (reset / export / import) -----------------------------------------",
+      "+        as_of = _parse_day_param(values[0])","+        if as_of < as_of_min or as_of > accepted_day:","+            validation_failed(\"invalid as_of\")","+        out[\"as_of\"] = as_of","+    return out","+","+"," # ---- state snapshots (reset / export / import) -----------------------------------------"
     ]],
     [343,393,[
-      "         \"idempotency\": [],","+        \"as_of_min\": 0,","+        \"as_of_base\": {},","+        \"as_of_history\": [],","     }",
+      "         \"idempotency\": [],","+        \"as_of_min\": 0,","+        \"as_of_base\": {},","+        \"as_of_history\": [],","     }"
     ]],
     [403,456,[
-      "     state[\"deployments\"] = dep_rows","+    state[\"as_of_min\"] = 0","+    state[\"as_of_base\"] = {","+        row[\"deployment_id\"]: {\"criticality\": row[\"criticality\"],","+                               \"windows\": list(row[\"windows\"])}","+        for row in dep_rows","+    }","+    state[\"as_of_history\"] = []","     return state",
+      "     state[\"deployments\"] = dep_rows","+    state[\"as_of_min\"] = 0","+    state[\"as_of_base\"] = {","+        row[\"deployment_id\"]: {\"criticality\": row[\"criticality\"],","+                               \"windows\": list(row[\"windows\"])}","+        for row in dep_rows","+    }","+    state[\"as_of_history\"] = []","     return state"
     ]],
     [499,559,[
-      " ","-def validate_state_dict(sd):","+def validate_state2_state_dict(sd):","     \"\"\"Validate and normalize a stage-2 state document.\"\"\"",
+      " ","-def validate_state_dict(sd):","+def validate_state2_state_dict(sd):","     \"\"\"Validate and normalize a stage-2 state document.\"\"\""
     ]],
     [503,563,[
-      "         validation_failed(\"invalid state document\")","-    _check_object(sd, STATE_KEYS)","+    _check_object(sd, STATE2_KEYS)","     accepted_day = sd[\"accepted_day\"]",
+      "         validation_failed(\"invalid state document\")","-    _check_object(sd, STATE_KEYS)","+    _check_object(sd, STATE2_KEYS)","     accepted_day = sd[\"accepted_day\"]"
     ]],
     [776,836,[
       " ","+def _validate_via_list(value):","+    if type(value) is not list:","+        validation_failed(\"invalid via\")","+    out = []","+    for name in value:","+        if type(name) is not str or PACKAGE_RE.fullmatch(name) is None:","+            validation_failed(\"invalid via\")","+        out.append(name)","+    if out != sorted(set(out)):",
@@ -3041,19 +3115,19 @@ const traceHunks={
       "+        _check_int_range(row[\"criticality\"], 1, 5)","+        _check_windows(row[\"windows\"])","+        base_rows[dep_id] = {\"criticality\": row[\"criticality\"],","+                             \"windows\": list(row[\"windows\"])}","+    history = sd[\"as_of_history\"]","+    if type(history) is not list:","+        validation_failed(\"invalid as_of_history\")","+    history_rows = []","+    for item in history:","+        _check_object(item, (\"deployment_id\", \"day\"), (\"criticality\", \"windows\"))",
       "+        if type(item[\"deployment_id\"]) is not str \\","+                or item[\"deployment_id\"] not in dep_ids:","+            validation_failed(\"unknown deployment in as_of_history\")","+        _check_day(item[\"day\"])","+        if \"criticality\" not in item and \"windows\" not in item:","+            validation_failed(\"empty as_of_history record\")","+        row = {\"deployment_id\": item[\"deployment_id\"], \"day\": item[\"day\"]}","+        if \"criticality\" in item:","+            _check_int_range(item[\"criticality\"], 1, 5)","+            row[\"criticality\"] = item[\"criticality\"]",
       "+        if \"windows\" in item:","+            _check_windows(item[\"windows\"])","+            row[\"windows\"] = list(item[\"windows\"])","+        history_rows.append(row)","+    for index, release in enumerate(normalized[\"releases\"]):","+        release[\"requires\"] = requires_by_index[index]","+    for index, exposure in enumerate(normalized[\"exposures\"]):","+        exposure.update(extras_by_index[index])","+    normalized[\"as_of_min\"] = as_of_min","+    normalized[\"as_of_base\"] = base_rows",
-      "+    normalized[\"as_of_history\"] = history_rows","+    return normalized","+","+"," def _check_old_packages_list(value):",
+      "+    normalized[\"as_of_history\"] = history_rows","+    return normalized","+","+"," def _check_old_packages_list(value):"
     ]],
     [1021,1204,[
       " ","+def convert_s2_to_s3(s2):","+    payload = copy.deepcopy(s2)","+    accepted = payload[\"accepted_day\"]","+    for release in payload[\"releases\"]:","+        release[\"requires\"] = []","+    for exposure in payload[\"exposures\"]:","+        package = exposure[\"package\"]","+        exposure[\"via\"] = [package]","+        exposure[\"history\"] = [{\"day\": exposure[\"opened_day\"],",
       "+                                \"version\": exposure[\"version\"],","+                                \"via\": [package]}]","+    payload[\"as_of_min\"] = accepted","+    payload[\"as_of_base\"] = {","+        dep[\"deployment_id\"]: {\"criticality\": dep[\"criticality\"],","+                               \"windows\": list(dep[\"windows\"])}","+        for dep in payload[\"deployments\"]","+    }","+    payload[\"as_of_history\"] = []","+    return payload",
-      "+","+"," def validate_import_document(doc):",
+      "+","+"," def validate_import_document(doc):"
     ]],
     [1039,1243,[
       "     fmt = doc.get(\"format\")","-    if fmt == \"exposure.stage2.export\":","+    if fmt == \"exposure.stage3.export\":","         return validate_state_dict(state)","+    if fmt == \"exposure.stage2.export\":","+        s2 = validate_state2_state_dict(state)","+        return validate_state_dict(convert_s2_to_s3(s2))","     if fmt == \"exposure.stage1.export\":","         s1 = validate_s1_state_dict(state)","-        return validate_state_dict(convert_s1_to_s2(s1))",
-      "+        s2 = validate_state2_state_dict(convert_s1_to_s2(s1))","+        return validate_state_dict(convert_s2_to_s3(s2))","     validation_failed(\"not an export document\")",
+      "+        s2 = validate_state2_state_dict(convert_s1_to_s2(s1))","+        return validate_state_dict(convert_s2_to_s3(s2))","     validation_failed(\"not an export document\")"
     ]],
     [1104,1312,[
-      "         self._order_cache = {}","+        self._req_cache = {}","+        self.as_of_min = 0","+        self.as_of_base = {}","+        self.as_of_history = []"," ",
+      "         self._order_cache = {}","+        self._req_cache = {}","+        self.as_of_min = 0","+        self.as_of_base = {}","+        self.as_of_history = []"," "
     ]],
     [1113,1325,[
       " ","+    def _release_requires(self, ecosystem, package, version_text):","+        \"\"\"List of (required_package_name, (introduced_order|None, fixed_order|None)).\"\"\"","+        order_value = self._order(ecosystem, version_text)","+        cache_key = (ecosystem, package, order_value)","+        cached = self._req_cache.get(cache_key)","+        if cached is not None:","+            return cached","+        entry = self.release_lookup.get((ecosystem, package), {}).get(order_value)","+        if entry is None:",
@@ -3062,79 +3136,79 @@ const traceHunks={
       "+            required.update(targets)","+        tops = sorted(set(running) - required)","+        via = {key: set() for key in running}","+        for top in tops:","+            name = top[1]","+            seen = set()","+            stack = [top]","+            while stack:","+                current = stack.pop()","+                if current in seen:",
       "+                    continue","+                seen.add(current)","+                via[current].add(name)","+                stack.extend(edges.get(current, ()))","+        return {key: sorted(names) for key, names in via.items()}","+","+    def _deployment_state_at(self, dep_id, day):","+        base = self.as_of_base.get(dep_id)","+        if base is None:","+            dep = self.deployments[dep_id]",
       "+            criticality = dep[\"criticality\"]","+            windows = list(dep[\"windows\"])","+        else:","+            criticality = base[\"criticality\"]","+            windows = list(base[\"windows\"])","+        for change in self.as_of_history:","+            if change[\"deployment_id\"] != dep_id or change[\"day\"] > day:","+                continue","+            if \"criticality\" in change:","+                criticality = change[\"criticality\"]",
-      "+            if \"windows\" in change:","+                windows = list(change[\"windows\"])","+        return criticality, windows","+","     def _load_state_dict(self, sd):",
+      "+            if \"windows\" in change:","+                windows = list(change[\"windows\"])","+        return criticality, windows","+","     def _load_state_dict(self, sd):"
     ]],
     [1141,1416,[
-      "                      \"version\": row[\"version\"], \"day\": row[\"day\"],","-                     \"yanked_day\": row[\"yanked_day\"]}","+                     \"yanked_day\": row[\"yanked_day\"],","+                     \"requires\": _requires_copy(row.get(\"requires\", []))}","             self.releases.append(entry)",
+      "                      \"version\": row[\"version\"], \"day\": row[\"day\"],","-                     \"yanked_day\": row[\"yanked_day\"]}","+                     \"yanked_day\": row[\"yanked_day\"],","+                     \"requires\": _requires_copy(row.get(\"requires\", []))}","             self.releases.append(entry)"
     ]],
     [1148,1424,[
-      "                           (order_value, entry))","+        self._req_cache = {}","         for row in sd[\"advisories\"]:",
+      "                           (order_value, entry))","+        self._req_cache = {}","         for row in sd[\"advisories\"]:"
     ]],
     [1181,1458,[
-      "             record = dict(row)","+            record[\"via\"] = list(row.get(\"via\", []))","+            record[\"history\"] = [{\"day\": event[\"day\"],","+                                  \"version\": event[\"version\"],","+                                  \"via\": list(event[\"via\"])}","+                                 for event in row.get(\"history\", [])]","             self.exposures_all.append(record)",
+      "             record = dict(row)","+            record[\"via\"] = list(row.get(\"via\", []))","+            record[\"history\"] = [{\"day\": event[\"day\"],","+                                  \"version\": event[\"version\"],","+                                  \"via\": list(event[\"via\"])}","+                                 for event in row.get(\"history\", [])]","             self.exposures_all.append(record)"
     ]],
     [1187,1469,[
       "                     record[\"advisory_id\"])","+        self.as_of_min = sd.get(\"as_of_min\", 0)","+        self.as_of_base = {dep_id: {\"criticality\": row[\"criticality\"],","+                                    \"windows\": list(row[\"windows\"])}","+                           for dep_id, row in sd.get(\"as_of_base\", {}).items()}","+        self.as_of_history = []","+        for row in sd.get(\"as_of_history\", []):","+            item = {\"deployment_id\": row[\"deployment_id\"], \"day\": row[\"day\"]}","+            if \"criticality\" in row:","+                item[\"criticality\"] = row[\"criticality\"]",
-      "+            if \"windows\" in row:","+                item[\"windows\"] = list(row[\"windows\"])","+            self.as_of_history.append(item)","         for row in sd[\"plans\"]:",
+      "+            if \"windows\" in row:","+                item[\"windows\"] = list(row[\"windows\"])","+            self.as_of_history.append(item)","         for row in sd[\"plans\"]:"
     ]],
     [1227,1521,[
-      "                              \"day\": entry[\"day\"],","-                             \"yanked_day\": entry[\"yanked_day\"]})","+                             \"yanked_day\": entry[\"yanked_day\"],","+                             \"requires\": _requires_copy(entry[\"requires\"])})","         advisories = [_advisory_view(self.advisories[aid])",
+      "                              \"day\": entry[\"day\"],","-                             \"yanked_day\": entry[\"yanked_day\"]})","+                             \"yanked_day\": entry[\"yanked_day\"],","+                             \"requires\": _requires_copy(entry[\"requires\"])})","         advisories = [_advisory_view(self.advisories[aid])"
     ]],
     [1242,1537,[
-      "                 \"version\": row[\"version\"],","+                \"via\": list(row.get(\"via\", [])),","                 \"opened_day\": row[\"opened_day\"],",
+      "                 \"version\": row[\"version\"],","+                \"via\": list(row.get(\"via\", [])),","                 \"opened_day\": row[\"opened_day\"],"
     ]],
     [1245,1541,[
-      "                 \"closed_day\": row[\"closed_day\"],","+                \"history\": [{\"day\": event[\"day\"], \"version\": event[\"version\"],","+                             \"via\": list(event[\"via\"])}","+                            for event in row.get(\"history\", [])],","             })",
+      "                 \"closed_day\": row[\"closed_day\"],","+                \"history\": [{\"day\": event[\"day\"], \"version\": event[\"version\"],","+                             \"via\": list(event[\"via\"])}","+                            for event in row.get(\"history\", [])],","             })"
     ]],
     [1273,1572,[
-      "             \"idempotency\": idem,","+            \"as_of_min\": self.as_of_min,","+            \"as_of_base\": {dep_id: {\"criticality\": row[\"criticality\"],","+                                    \"windows\": list(row[\"windows\"])}","+                           for dep_id, row in sorted(self.as_of_base.items())},","+            \"as_of_history\": copy.deepcopy(self.as_of_history),","         }",
+      "             \"idempotency\": idem,","+            \"as_of_min\": self.as_of_min,","+            \"as_of_base\": {dep_id: {\"criticality\": row[\"criticality\"],","+                                    \"windows\": list(row[\"windows\"])}","+                           for dep_id, row in sorted(self.as_of_base.items())},","+            \"as_of_history\": copy.deepcopy(self.as_of_history),","         }"
     ]],
     [1278,1582,[
-      "         checksum = hashlib.sha256(canonical_json(state).encode(\"utf-8\")).hexdigest()","-        return {\"format\": \"exposure.stage2.export\", \"version\": 1,","+        return {\"format\": \"exposure.stage3.export\", \"version\": 1,","                 \"state\": state, \"checksum\": checksum}",
+      "         checksum = hashlib.sha256(canonical_json(state).encode(\"utf-8\")).hexdigest()","-        return {\"format\": \"exposure.stage2.export\", \"version\": 1,","+        return {\"format\": \"exposure.stage3.export\", \"version\": 1,","                 \"state\": state, \"checksum\": checksum}"
     ]],
     [1341,1645,[
-      "                  \"version\": record[\"version\"], \"day\": record[\"day\"],","-                 \"yanked_day\": record.get(\"yanked_day\")}","+                 \"yanked_day\": record.get(\"yanked_day\"),","+                 \"requires\": _requires_copy(record.get(\"requires\", []))}","         self.releases.append(entry)",
+      "                  \"version\": record[\"version\"], \"day\": record[\"day\"],","-                 \"yanked_day\": record.get(\"yanked_day\")}","+                 \"yanked_day\": record.get(\"yanked_day\"),","+                 \"requires\": _requires_copy(record.get(\"requires\", []))}","         self.releases.append(entry)"
     ]],
     [1347,1652,[
-      "         bisect.insort(self.releases_sorted.setdefault(key, []), (order_value, entry))","+        self._req_cache = {}"," ",
+      "         bisect.insort(self.releases_sorted.setdefault(key, []), (order_value, entry))","+        self._req_cache = {}"," "
     ]],
     [1357,1663,[
-      "     def _open_exposure(self, dep_id, adv_id, ecosystem, package, version, day,","-                       severity):","+                       severity, via=None):","+        via_list = list(via) if via is not None else []","         record = {",
+      "     def _open_exposure(self, dep_id, adv_id, ecosystem, package, version, day,","-                       severity):","+                       severity, via=None):","+        via_list = list(via) if via is not None else []","         record = {"
     ]],
     [1364,1671,[
-      "             \"version\": version,","+            \"via\": via_list,","             \"opened_day\": day,",
+      "             \"version\": version,","+            \"via\": via_list,","             \"opened_day\": day,"
     ]],
     [1367,1675,[
-      "             \"closed_day\": None,","+            \"history\": [{\"day\": day, \"version\": version, \"via\": list(via_list)}],","         }",
+      "             \"closed_day\": None,","+            \"history\": [{\"day\": day, \"version\": version, \"via\": list(via_list)}],","         }"
     ]],
     [1388,1697,[
-      "             if in_ranges(order_value, parsed_ranges):","+                via_map = self._compute_via(dep[\"packages\"])","                 self._open_exposure(dep_id, advisory_id, key[0], key[1],","                                     version_text, advisory[\"published_day\"],","-                                    advisory[\"severity\"])","+                                    advisory[\"severity\"],","+                                    via=via_map.get(key, []))"," ",
+      "             if in_ranges(order_value, parsed_ranges):","+                via_map = self._compute_via(dep[\"packages\"])","                 self._open_exposure(dep_id, advisory_id, key[0], key[1],","                                     version_text, advisory[\"published_day\"],","-                                    advisory[\"severity\"])","+                                    advisory[\"severity\"],","+                                    via=via_map.get(key, []))"," "
     ]],
     [1406,1717,[
-      "                            \"packages\": history_packages})","+        via_map = self._compute_via(new_packages)","         exposed = {}",
+      "                            \"packages\": history_packages})","+        via_map = self._compute_via(new_packages)","         exposed = {}"
     ]],
     [1424,1736,[
       "             key = (dep_id, adv_id)","+            key_pair = (ecosystem, package)","+            new_via = via_map.get(key_pair, [])","             record = self.exposures_open.get(key)","             if record is not None:","+                changed = record[\"version\"] != version_text or record[\"via\"] != new_via","                 record[\"version\"] = version_text","+                record[\"via\"] = list(new_via)","+                if changed:","+                    record[\"history\"].append({\"day\": day, \"version\": version_text,",
-      "+                                              \"via\": list(new_via)})","             else:",
+      "+                                              \"via\": list(new_via)})","             else:"
     ]],
     [1430,1749,[
-      "                                     version_text, day,","-                                    self.advisories[adv_id][\"severity\"])","+                                    self.advisories[adv_id][\"severity\"],","+                                    via=new_via)"," ",
+      "                                     version_text, day,","-                                    self.advisories[adv_id][\"severity\"])","+                                    self.advisories[adv_id][\"severity\"],","+                                    via=new_via)"," "
     ]],
     [1445,1765,[
-      "         self.changes.append(stored)","+        self.as_of_history.append(copy.deepcopy(stored))"," ",
+      "         self.changes.append(stored)","+        self.as_of_history.append(copy.deepcopy(stored))"," "
     ]],
     [1537,1858,[
-      "             day = body[\"day\"]","+            requires = _requires_copy(body.get(\"requires\", []))","             key = (ecosystem, package)",
+      "             day = body[\"day\"]","+            requires = _requires_copy(body.get(\"requires\", []))","             key = (ecosystem, package)"
     ]],
     [1542,1864,[
       "             record = {\"ecosystem\": ecosystem, \"package\": package,","-                      \"version\": version, \"day\": day, \"yanked_day\": None}","+                      \"version\": version, \"day\": day, \"yanked_day\": None,","+                      \"requires\": requires}","             self._add_release(record)","             return 201, {\"release\": {\"ecosystem\": ecosystem, \"package\": package,","-                                     \"version\": version, \"day\": day}}, \\","-                {\"kind\": \"release\", \"day\": day, \"release\": record}","+                                     \"version\": version, \"day\": day,","+                                     \"requires\": _requires_copy(requires)}}, \\",
-      "+                {\"kind\": \"release\", \"day\": day, \"release\": copy.deepcopy(record)}"," ",
+      "+                {\"kind\": \"release\", \"day\": day, \"release\": copy.deepcopy(record)}"," "
     ]],
     [1670,1994,[
-      "         if route == \"get_deployment\":","+            as_of = query.get(\"as_of\") if query else None","+            if as_of is not None:","+                return 200, {\"deployment\": self._deployment_view_as_of(","+                    params[\"deployment_id\"], as_of)}, None","             return 200, {\"deployment\": self._deployment_view(params[\"deployment_id\"])}, None",
+      "         if route == \"get_deployment\":","+            as_of = query.get(\"as_of\") if query else None","+            if as_of is not None:","+                return 200, {\"deployment\": self._deployment_view_as_of(","+                    params[\"deployment_id\"], as_of)}, None","             return 200, {\"deployment\": self._deployment_view(params[\"deployment_id\"])}, None"
     ]],
     [1679,2007,[
-      "         if route == \"summary\":","-            return self._op_summary()","+            return self._op_summary(query)"," ",
+      "         if route == \"summary\":","-            return self._op_summary()","+            return self._op_summary(query)"," "
     ]],
     [1683,2011,[
       " ","+    def _exposure_view(self, exp, day):","+        advisory = self.advisories[exp[\"advisory_id\"]]","+        exploited_day = advisory[\"exploited_day\"]","+        return {","+            \"deployment_id\": exp[\"deployment_id\"],","+            \"advisory_id\": exp[\"advisory_id\"],","+            \"ecosystem\": exp[\"ecosystem\"],","+            \"package\": exp[\"package\"],","+            \"version\": exp[\"version\"],",
@@ -3144,7 +3218,7 @@ const traceHunks={
       "+","+    def _open_records_at(self, as_of):","+        rows = []","+        for exp in self.exposures_all:","+            if exp[\"opened_day\"] <= as_of and (exp[\"closed_day\"] is None","+                                               or exp[\"closed_day\"] > as_of):","+                rows.append(exp)","+        return rows","+","+    def _deployment_view_as_of(self, dep_id, as_of):",
       "+        dep = self.deployments[dep_id]","+        criticality, windows = self._deployment_state_at(dep_id, as_of)","+        last_scan = None","+        for scan in self.scans:","+            if scan[\"deployment_id\"] == dep_id and scan[\"day\"] <= as_of:","+                last_scan = scan","+        packages = []","+        last_scan_day = None","+        if last_scan is not None:","+            last_scan_day = last_scan[\"day\"]",
       "+            packages = sorted(","+                [{\"ecosystem\": item[\"ecosystem\"], \"package\": item[\"package\"],","+                  \"version\": item[\"version\"]} for item in last_scan[\"packages\"]],","+                key=lambda item: (item[\"ecosystem\"], item[\"package\"]))","+        return {","+            \"deployment_id\": dep[\"deployment_id\"],","+            \"team_id\": dep[\"team_id\"],","+            \"criticality\": criticality,","+            \"windows\": list(windows),","+            \"packages\": packages,",
-      "+            \"last_scan_day\": last_scan_day,","+        }","+","     def _op_exposures(self, query, caller):",
+      "+            \"last_scan_day\": last_scan_day,","+        }","+","     def _op_exposures(self, query, caller):"
     ]],
     [1694,2094,[
       "         after = query.get(\"after\")","-        if dep_filter is not None:","-            keys = sorted((dep_filter, aid)","-                          for aid in self.open_by_dep.get(dep_filter, ()))","-        elif caller[0] == \"team\":","-            team_id = caller[1]","-            keys = []","-            for dep_id, dep in self.deployments.items():","-                if dep[\"team_id\"] == team_id:","-                    for aid in self.open_by_dep.get(dep_id, ()):",
@@ -3152,23 +3226,23 @@ const traceHunks={
       "+            records = {}","+            for key in self._sorted_open_keys():","+                exp = self.exposures_open[key]","+                if dep_filter is not None and exp[\"deployment_id\"] != dep_filter:","+                    continue","+                if caller[0] == \"team\" and \\","+                        self.deployments[exp[\"deployment_id\"]][\"team_id\"] != caller[1]:","+                    continue","+                if eco_filter is not None and exp[\"ecosystem\"] != eco_filter:","+                    continue",
       "+                records[key] = exp","+            keys = sorted(records)","+            if after is not None:","+                index = bisect.bisect_right(keys, after)","+                keys = keys[index:]","+            page = keys[:limit]","+            has_more = len(keys) > limit","+            rows = [self._exposure_view(records[key], effective_day) for key in page]","+            return 200, {\"exposures\": rows, \"has_more\": has_more}, None","+        records = {}",
       "+        for exp in self._open_records_at(as_of):","+            if dep_filter is not None and exp[\"deployment_id\"] != dep_filter:","+                continue","+            if caller[0] == \"team\" and \\","+                    self.deployments[exp[\"deployment_id\"]][\"team_id\"] != caller[1]:","+                continue","+            if eco_filter is not None and exp[\"ecosystem\"] != eco_filter:","+                continue","+            records[(exp[\"deployment_id\"], exp[\"advisory_id\"])] = exp","+        keys = sorted(records)",
-      "         if after is not None:",
+      "         if after is not None:"
     ]],
     [1715,2132,[
       "         has_more = len(keys) > limit","-        day = self.accepted_day","-        rows = []","-        for key in page:","-            exp = self.exposures_open[key]","-            advisory = self.advisories[exp[\"advisory_id\"]]","-            rows.append({","-                \"deployment_id\": exp[\"deployment_id\"],","-                \"advisory_id\": exp[\"advisory_id\"],","-                \"ecosystem\": exp[\"ecosystem\"],",
       "-                \"package\": exp[\"package\"],","-                \"version\": exp[\"version\"],","-                \"opened_day\": exp[\"opened_day\"],","-                \"fix_by\": exp[\"fix_by\"],","-                \"exploited\": advisory[\"exploited_day\"] is not None,","-                \"overdue\": day > exp[\"fix_by\"],","-            })","+        rows = [self._exposure_view_as_of(records[key], as_of) for key in page]","         return 200, {\"exposures\": rows, \"has_more\": has_more}, None"," ",
       "-    def _op_summary(self):","-        day = self.accepted_day","-        open_count = len(self.exposures_open)","+    def _op_summary(self, query):","+        as_of = query.get(\"as_of\") if query else None","+        if as_of is None:","+            day = self.accepted_day","+            exposures = list(self.exposures_open.values())","+        else:","+            day = as_of",
-      "+            exposures = self._open_records_at(as_of)","+        open_count = len(exposures)","         overdue = 0",
+      "+            exposures = self._open_records_at(as_of)","+        open_count = len(exposures)","         overdue = 0"
     ]],
     [1739,2147,[
-      "         risk = 0","-        for exp in self.exposures_open.values():","+        for exp in exposures:","             advisory = self.advisories[exp[\"advisory_id\"]]","-            exploited = advisory[\"exploited_day\"] is not None","+            exploited_day = advisory[\"exploited_day\"]","+            exploited = exploited_day is not None and exploited_day <= day","             is_overdue = day > exp[\"fix_by\"]",
+      "         risk = 0","-        for exp in self.exposures_open.values():","+        for exp in exposures:","             advisory = self.advisories[exp[\"advisory_id\"]]","-            exploited = advisory[\"exploited_day\"] is not None","+            exploited_day = advisory[\"exploited_day\"]","+            exploited = exploited_day is not None and exploited_day <= day","             is_overdue = day > exp[\"fix_by\"]"
     ]],
     [1747,2156,[
-      "                 overdue += 1","-            criticality = self.deployments[exp[\"deployment_id\"]][\"criticality\"]","+            if as_of is None:","+                criticality = self.deployments[exp[\"deployment_id\"]][\"criticality\"]","+            else:","+                criticality = self._deployment_state_at(exp[\"deployment_id\"], day)[0]","             risk += (criticality * advisory[\"severity\"]",
+      "                 overdue += 1","-            criticality = self.deployments[exp[\"deployment_id\"]][\"criticality\"]","+            if as_of is None:","+                criticality = self.deployments[exp[\"deployment_id\"]][\"criticality\"]","+            else:","+                criticality = self._deployment_state_at(exp[\"deployment_id\"], day)[0]","             risk += (criticality * advisory[\"severity\"]"
     ]],
     [1813,2225,[
-      "                 if route == \"exposures\":","-                    query_data = _parse_query(query)","+                    query_data = _parse_exposures_query(query, self.accepted_day,","+                                                        self.as_of_min)","+                elif route in (\"summary\", \"get_deployment\"):","+                    query_data = _parse_as_of_only_query(query, self.accepted_day,","+                                                         self.as_of_min)","             caller_id = _caller_str(caller)",
-    ]],
+      "                 if route == \"exposures\":","-                    query_data = _parse_query(query)","+                    query_data = _parse_exposures_query(query, self.accepted_day,","+                                                        self.as_of_min)","+                elif route in (\"summary\", \"get_deployment\"):","+                    query_data = _parse_as_of_only_query(query, self.accepted_day,","+                                                         self.as_of_min)","             caller_id = _caller_str(caller)"
+    ]]
   ],
   "stage-3/selftest.py":[
     [216,216,[
@@ -3195,29 +3269,29 @@ const traceHunks={
       "+              ‹masked›)","+        s3 = c.get(‹masked›, ‹masked›)[‹masked›]","+        check(s3[‹masked›] == ‹masked› and s3[‹masked›] == ‹masked› and s3[‹masked›] == ‹masked›,","+              f\"summary current {s3}\")","+        # as_of validation","+        for bad in (‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›):","+            check(c.get(f\"/exposures?as_of={bad}\", ‹masked›)[‹masked›] == ‹masked›,","+                  f\"bad as_of exposures {bad}\")","+            check(c.get(f\"/summary?as_of={bad}\", ‹masked›)[‹masked›] == ‹masked›,","+                  f\"bad as_of summary {bad}\")",
       "+            check(c.get(f\"/deployments/d1?as_of={bad}\", ‹masked›)[‹masked›] == ‹masked›,","+                  f\"bad as_of deployment {bad}\")","+        # plan with requirements at day3 slots 3","+        st, body = c.post(‹masked›, ‹masked›, {‹masked›: ‹masked›, ‹masked›: ‹masked›}, h.key())","+        check(st == ‹masked›, f\"plan req {st} {body}\")","+        ups = {(u[‹masked›], u[‹masked›], u[‹masked›]): u[‹masked›]","+               for u in body[‹masked›][‹masked›]}","+        check((‹masked›, ‹masked›, ‹masked›) in ups and (‹masked›, ‹masked›, ‹masked›) in ups","+              and (‹masked›, ‹masked›, ‹masked›) in ups and len(ups) == ‹masked›,","+              f\"requirement plan {ups}\")",
       "+        check(ups[(‹masked›, ‹masked›, ‹masked›)] == ‹masked›, f\"app target {ups}\")","+        check(ups[(‹masked›, ‹masked›, ‹masked›)] in (‹masked›, ‹masked›), f\"libz target {ups}\")","+        # plan does not mutate what runs","+        dep_now = c.get(‹masked›, ‹masked›)[‹masked›][‹masked›]","+        check(dep_now[‹masked›][‹masked›][‹masked›] == ‹masked›, ‹masked›)","+        # slots 2 cannot close d1 (needs app+libz) and can close d2","+        st, body = c.post(‹masked›, ‹masked›, {‹masked›: ‹masked›, ‹masked›: ‹masked›}, h.key())","+        check(st == ‹masked› and len(body[‹masked›][‹masked›]) >= ‹masked›,","+              f\"plan slots2 {st} {body}\")","+    finally:",
-      "+        h.close()","+","+"," def run():",
+      "+        h.close()","+","+"," def run():"
     ]],
     [219,451,[
-      "     test_stage1_document()","+    test_stage2_document()","+    test_requires_via_plan_asof()","     h = Harness()",
+      "     test_stage1_document()","+    test_stage2_document()","+    test_requires_via_plan_asof()","     h = Harness()"
     ]],
     [237,471,[
-      "         check(status == ‹masked› and body[‹masked›] ==","-              {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›},","+              {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+               ‹masked›: []},","               f\"plain release {body}\")",
+      "         check(status == ‹masked› and body[‹masked›] ==","-              {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›},","+              {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+               ‹masked›: []},","               f\"plain release {body}\")"
     ]],
     [300,535,[
-      "         check(len(body[‹masked›]) == ‹masked› and body[‹masked›][‹masked›][‹masked›] == ‹masked›","-              and body[‹masked›][‹masked›][‹masked›] == ‹masked›, f\"heron exposure {body}\")","+              and body[‹masked›][‹masked›][‹masked›] == ‹masked›","+              and body[‹masked›][‹masked›][‹masked›] == [‹masked›],","+              f\"heron exposure {body}\")","         check(c.get(‹masked›, ‹masked›)[‹masked›][‹masked›] ==",
+      "         check(len(body[‹masked›]) == ‹masked› and body[‹masked›][‹masked›][‹masked›] == ‹masked›","-              and body[‹masked›][‹masked›][‹masked›] == ‹masked›, f\"heron exposure {body}\")","+              and body[‹masked›][‹masked›][‹masked›] == ‹masked›","+              and body[‹masked›][‹masked›][‹masked›] == [‹masked›],","+              f\"heron exposure {body}\")","         check(c.get(‹masked›, ‹masked›)[‹masked›][‹masked›] =="
     ]],
     [428,665,[
-      "         doc = c.get(‹masked›)[‹masked›]","-        check(doc[‹masked›] == ‹masked›, ‹masked›)","+        check(doc[‹masked›] == ‹masked›, ‹masked›)","         h2 = Harness()",
-    ]],
-  ],
+      "         doc = c.get(‹masked›)[‹masked›]","-        check(doc[‹masked›] == ‹masked›, ‹masked›)","+        check(doc[‹masked›] == ‹masked›, ‹masked›)","         h2 = Harness()"
+    ]]
+  ]
 },
 "e92a68b9232699dbfcfdbe58af77cf3222cd7431":{
   "factory/ledger-3.md":[
     [25,25,[
       " - Received CONTRACTs: Optimizer 04:16:49Z, Evaluator 04:17:48Z, Builder 04:18:43Z, Verifier 04:21:04Z (all UTC). Optimization box from Optimizer's CONTRACT: 75 min ends 05:31:49Z, +10 min handoff grace 05:41:49Z. Builder's interface contract commit 4619e5f. — `next` = WAIT_BUILD waiting for the first BUILD.","+- BUILD b09fb485c3e08608578086895e4884037a899cb2 posted by Builder 04:34:05Z (POLICY_SWITCH=reference); Verifier ACCEPT b09fb48 at 04:37:26Z (`Not run: none`, C1..C12 pass). — waiting for Evaluator verdict and Optimizer HANDOFF."," "," ## Current sha","-none","+b09fb485c3e08608578086895e4884037a899cb2"," "," ## Expected next record","-BUILD from Builder","+PASS or FAIL from Evaluator; then HANDOFF from Optimizer",
-      " ",
-    ]],
-  ],
+      " "
+    ]]
+  ]
 },
 "13f54531d20c9149743daf565a40e30440f19078":{
   "stage-3/policy.py":[
@@ -3281,12 +3355,12 @@ const traceHunks={
       "+                        plan.append({\"deployment_id\": dep_id, \"ecosystem\": eco2,","+                                     \"package\": pkg2, \"version\": v2})","+                        dep_maps.setdefault(dep_id, {})[k2] = v2","+                    found = True","+                    break","+                if found:","+                    break","+            if found:","+                break","+        if not found:",
       "+            break","+    return plan","+","+","+def make_policy3(**opts):","+    def policy(snap):","+        return build_plan3(snap, opts)","+    return policy","+","+FINAL_STAGE3_OPTS = {",
       "+    \"max_moves_per_dep\": 5,","+    \"per_key_keep\": 1,","+    \"target_cap\": 3,","+    \"version_cap\": 2,","+    \"max_states\": 150,","+    \"composite_inputs\": 6,","+}","+","+","+def build_plan(snapshot: dict) -> list[dict]:",
-      "+    return build_plan3(snapshot, FINAL_STAGE3_OPTS)","+","+","+plan_upgrades = build_plan",
-    ]],
+      "+    return build_plan3(snapshot, FINAL_STAGE3_OPTS)","+","+","+plan_upgrades = build_plan"
+    ]]
   ],
   "stage-3/test_policy_interface.py":[
     [1,1,[
-      " #!/usr/bin/env python3","-‹masked›","+‹masked›"," "," ‹masked›","-‹masked›","+‹masked›"," ‹masked›",
+      " #!/usr/bin/env python3","-‹masked›","+‹masked›"," "," ‹masked›","-‹masked›","+‹masked›"," ‹masked›"
     ]],
     [283,283,[
       "     assert cost <= slots, f\"slot cost {cost} > {slots}\"","+    # Stage-3 rule 3: requirements incident to upgraded packages must hold after","+    # all of a deployment's upgrades are carried out together.","+    req_index = {}","+    raw_rel = snap.get(‹masked›)","+    rel_rows = []","+    if isinstance(raw_rel, list) and raw_rel:","+        rel_rows = raw_rel","+    else:","+        grouped = snap.get(‹masked›) or {}",
@@ -3294,7 +3368,7 @@ const traceHunks={
       "+                        for r in vals:","+                            if isinstance(r, dict):","+                                rel_rows.append({‹masked›: k, ‹masked›: pkg, **r})","+            if isinstance(raw_rel, dict):","+                for pkg, vals in raw_rel.items():","+                    for r in vals:","+                        if isinstance(r, dict):","+                            rel_rows.append({‹masked›: ‹masked›, ‹masked›: pkg, **r})","+    for r in rel_rows:","+        eco = r.get(‹masked›, ‹masked›)",
       "+        pkg = r[‹masked›]","+        reqs = r.get(‹masked›) or []","+        if reqs:","+            req_index[(eco, pkg, vorder(eco, r[‹masked›]))] = [","+                (f\"{eco}/{rq[‹masked›]}\", rq[‹masked›]) for rq in reqs]","+    upgrades_by_dep = {}","+    for u in plan:","+        upgrades_by_dep.setdefault(u[‹masked›], {})[","+            f\"{u[‹masked›]}/{u[‹masked›]}\"] = u[‹masked›]","+    for dep_id, upmap in upgrades_by_dep.items():",
       "+        d = deps[dep_id]","+        running = {(p.get(‹masked›, ‹masked›), p[‹masked›]): p[‹masked›]","+                   for p in d[‹masked›]}","+        final = {f\"{e}/{p}\": v for (e, p), v in running.items()}","+        final.update(upmap)","+        moved = set(upmap)","+        for key, ver in final.items():","+            eco_k, pkg_k = key.split(‹masked›, ‹masked›)","+            for dep_key, rng in req_index.get(","+                    (eco_k, pkg_k, vorder(eco_k, ver)), ()):",
-      "+                if key in moved or dep_key in moved:","+                    dep_eco, _ = dep_key.split(‹masked›, ‹masked›)","+                    dep_ver = final.get(dep_key)","+                    assert dep_ver is not None and inside(","+                        dep_eco, dep_ver, [rng]), \\","+                        f\"stage-3 requirement broken on {dep_id}: {key} {ver} needs {dep_key}\"","     if cost < slots:",
+      "+                if key in moved or dep_key in moved:","+                    dep_eco, _ = dep_key.split(‹masked›, ‹masked›)","+                    dep_ver = final.get(dep_key)","+                    assert dep_ver is not None and inside(","+                        dep_eco, dep_ver, [rng]), \\","+                        f\"stage-3 requirement broken on {dep_id}: {key} {ver} needs {dep_key}\"","     if cost < slots:"
     ]],
     [759,814,[
       " ","+@test","+def test_upgraded_package_requirement_forces_dependency_upgrade():","+    snap = {","+        ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+        ‹masked›: [dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›),","+                                   (‹masked›, ‹masked›, ‹masked›)])],","+        ‹masked›: [","+            {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+             ‹masked›: ‹masked›, ‹masked›: False, ‹masked›: [",
@@ -3306,67 +3380,67 @@ const traceHunks={
       "+","+@test","+def test_requirements_from_grouped_release_summary():","+    snap = {","+        ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+        ‹masked›: [dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›),","+                                   (‹masked›, ‹masked›, ‹masked›)])],","+        ‹masked›: {","+            ‹masked›: [","+                {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: False, ‹masked›: [",
       "+                    {‹masked›: ‹masked›, ‹masked›: {‹masked›: ‹masked›,","+                                                  ‹masked›: ‹masked›}}]},","+                {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: False, ‹masked›: [","+                    {‹masked›: ‹masked›, ‹masked›: {‹masked›: ‹masked›,","+                                                  ‹masked›: None}}]},","+            ],","+            ‹masked›: [","+                {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: False, ‹masked›: []},","+                {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: False, ‹masked›: []},","+            ],",
       "+        },","+        ‹masked›: [adv(‹masked›, ‹masked›, ‹masked›,","+                           [{‹masked›: ‹masked›, ‹masked›: ‹masked›}])],","+        ‹masked›: [exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›)],","+    }","+    plan = POLICY.build_plan(snap)","+    assert {u[‹masked›]: u[‹masked›] for u in plan} == {","+        ‹masked›: ‹masked›, ‹masked›: ‹masked›}, plan","+    assert check_plan(snap, plan) == ‹masked›","+",
-      "+"," def main():",
-    ]],
-  ],
+      "+"," def main():"
+    ]]
+  ]
 },
 "1597dc5a538eddb637126835dd8064c83f9dff05":{
   "factory/ledger-3.md":[
     [26,26,[
-      " - BUILD b09fb485c3e08608578086895e4884037a899cb2 posted by Builder 04:34:05Z (POLICY_SWITCH=reference); Verifier ACCEPT b09fb48 at 04:37:26Z (`Not run: none`, C1..C12 pass). — waiting for Evaluator verdict and Optimizer HANDOFF.","+- NUDGED Evaluator at 04:54Z: `Awaited: PASS or FAIL on b09fb485c3e08608578086895e4884037a899cb2` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min."," ",
-    ]],
-  ],
+      " - BUILD b09fb485c3e08608578086895e4884037a899cb2 posted by Builder 04:34:05Z (POLICY_SWITCH=reference); Verifier ACCEPT b09fb48 at 04:37:26Z (`Not run: none`, C1..C12 pass). — waiting for Evaluator verdict and Optimizer HANDOFF.","+- NUDGED Evaluator at 04:54Z: `Awaited: PASS or FAIL on b09fb485c3e08608578086895e4884037a899cb2` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min."," "
+    ]]
+  ]
 },
 "bbf571d130ddbd5f7e25041961cf921fa7a905dd":{
   "stage-3/app/config.py":[
     [7,7,[
-      " ","-POLICY_SWITCH = \"reference\"","+POLICY_SWITCH = \"optimized\"",
-    ]],
-  ],
+      " ","-POLICY_SWITCH = \"reference\"","+POLICY_SWITCH = \"optimized\""
+    ]]
+  ]
 },
 "9e00451874e014dc8ff136c24630e18ae1416cd2":{
   "factory/ledger-3.md":[
     [27,27,[
       " - NUDGED Evaluator at 04:54Z: `Awaited: PASS or FAIL on b09fb485c3e08608578086895e4884037a899cb2` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min.","+- Optimizer HANDOFF at 04:56:03Z (module stage-3/policy.py, 13f5453); Builder BUILD bbf571d130ddbd5f7e25041961cf921fa7a905dd at 04:58:27Z takes the module unchanged, POLICY_SWITCH=optimized (claimed +57.123% standard); Evaluator PASS on b09fb48 at 05:00:08Z; Verifier ACCEPT on bbf571d1 at 05:00:29Z (`Not run: none`, C1..C12 pass; shipped checks 12/12 stage 3). — waiting for Evaluator verdict on bbf571d1."," "," ## Current sha","-b09fb485c3e08608578086895e4884037a899cb2","+bbf571d130ddbd5f7e25041961cf921fa7a905dd"," "," ## Expected next record","-PASS or FAIL from Evaluator; then HANDOFF from Optimizer","+PASS or FAIL from Evaluator on bbf571d1",
-      " ",
-    ]],
-  ],
+      " "
+    ]]
+  ]
 },
 "a5b0a04af99b1e537f72019a7a11cb5018e8b8b6":{
   "factory/ledger-3.md":[
     [28,28,[
-      " - Optimizer HANDOFF at 04:56:03Z (module stage-3/policy.py, 13f5453); Builder BUILD bbf571d130ddbd5f7e25041961cf921fa7a905dd at 04:58:27Z takes the module unchanged, POLICY_SWITCH=optimized (claimed +57.123% standard); Evaluator PASS on b09fb48 at 05:00:08Z; Verifier ACCEPT on bbf571d1 at 05:00:29Z (`Not run: none`, C1..C12 pass; shipped checks 12/12 stage 3). — waiting for Evaluator verdict on bbf571d1.","+- NUDGED Evaluator at 05:16Z: `Awaited: PASS or FAIL on bbf571d130ddbd5f7e25041961cf921fa7a905dd` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min."," ",
-    ]],
-  ],
+      " - Optimizer HANDOFF at 04:56:03Z (module stage-3/policy.py, 13f5453); Builder BUILD bbf571d130ddbd5f7e25041961cf921fa7a905dd at 04:58:27Z takes the module unchanged, POLICY_SWITCH=optimized (claimed +57.123% standard); Evaluator PASS on b09fb48 at 05:00:08Z; Verifier ACCEPT on bbf571d1 at 05:00:29Z (`Not run: none`, C1..C12 pass; shipped checks 12/12 stage 3). — waiting for Evaluator verdict on bbf571d1.","+- NUDGED Evaluator at 05:16Z: `Awaited: PASS or FAIL on bbf571d130ddbd5f7e25041961cf921fa7a905dd` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min."," "
+    ]]
+  ]
 },
 "def277b25c4ef64d6d5db739b4a978036f0e4e1c":{
   "factory/ledger-3.md":[
     [10,10,[
       " ## Requirements","-- [ ] R1: release `requires` (up to 10, other package same ecosystem, range); release record always shows `requires`, `[]` when none; validation (§Requirements) — Builder — pending","-- [ ] R2: requires/holds, top-level packages, exposure `via` list in package order without repeats, empty when none (§Top-level packages) — Builder — pending","-- [ ] R3: plans: rule 3 extended so requirements of and on upgraded packages hold after a deployment's upgrades together; rule 4 replaced by same-deployment closing sets (§Plans) — Builder/Optimizer — pending","-- [ ] R4: `as_of` on GET /exposures and GET /summary: end-of-day state (version/via then, exploited/overdue as of day, summary day=as_of, weights on that day); validation 0..highest day after limit/after (§Reading the past) — Builder — pending","-- [ ] R5: `as_of` on GET /deployments/{id}: criticality, windows, latest scan up to day, last_scan_day (§Reading the past) — Builder — pending","-- [ ] R6: POST /_test/import accepts stage-2 export (requires nothing, ecosystems kept, prior responses repeated); as_of >= highest recorded day else 422 (§Upgrades) — Builder — pending","-- [ ] R7: stage-1 and stage-2 requirements continue to apply (§ stage-3 header) — Builder — pending","-- [ ] R8: policy beats the stage-3 starting policy on held quarters with its own fresh seeds — Optimizer — pending","-- [ ] R9: Verifier ACCEPT on a BUILD sha — Verifier — pending",
       "-- [ ] R10: Evaluator PASS on objective, latency and consistency gates — Evaluator — pending","+- [x] R1: release `requires` (up to 10, other package same ecosystem, range); release record always shows `requires`, `[]` when none; validation (§Requirements) — Builder — Verifier ACCEPT bbf571d1: C1..C12 pass; shipped checks 26/26","+- [x] R2: requires/holds, top-level packages, exposure `via` list in package order without repeats, empty when none (§Top-level packages) — Builder — Verifier ACCEPT bbf571d1: C1..C12 pass","+- [x] R3: plans: rule 3 extended so requirements of and on upgraded packages hold after a deployment's upgrades together; rule 4 replaced by same-deployment closing sets (§Plans) — Builder/Optimizer — Verifier ACCEPT bbf571d1: C1..C12 pass; volume plan0 0.074s, plan180 0.068s","+- [x] R4: `as_of` on GET /exposures and GET /summary: end-of-day state (version/via then, exploited/overdue as of day, summary day=as_of, weights on that day); validation 0..highest day after limit/after (§Reading the past) — Builder — Verifier ACCEPT bbf571d1: C1..C12 pass; as_of queries 0.001-0.002s","+- [x] R5: `as_of` on GET /deployments/{id}: criticality, windows, latest scan up to day, last_scan_day (§Reading the past) — Builder — Verifier ACCEPT bbf571d1: C1..C12 pass","+- [x] R6: POST /_test/import accepts stage-2 export (requires nothing, ecosystems kept, prior responses repeated); as_of >= highest recorded day else 422 (§Upgrades) — Builder — Verifier ACCEPT bbf571d1: check_stage3.py --stage2-export 7/7; import 0.31s","+- [x] R7: stage-1 and stage-2 requirements continue to apply (§ stage-3 header) — Builder — Verifier ACCEPT bbf571d1: shipped checks 26/26 (stage 1 8/8, stage 2 12/12, stage 3 6/6); restart check passed; dashboard check passed","+- [x] R8: policy beats the stage-3 starting policy on held quarters with its own fresh seeds — Optimizer — Evaluator PASS bbf571d1: standard +57.3609%, shared +68.343%, staggered +72.1723%, standard_max +57.9435% mean change, 0 worse on all; audit clean","+- [x] R9: Verifier ACCEPT on a BUILD sha — Verifier — ACCEPT bbf571d1 at 05:00:29Z, `Not run: none`",
-      "+- [x] R10: Evaluator PASS on objective, latency and consistency gates — Evaluator — PASS bbf571d1 at 05:30:29Z: latency p50 0.99 ms / p99 7.69 ms / max 206.28 ms (budget 1000 ms), audit clean (28 quarters), differential match"," ",
+      "+- [x] R10: Evaluator PASS on objective, latency and consistency gates — Evaluator — PASS bbf571d1 at 05:30:29Z: latency p50 0.99 ms / p99 7.69 ms / max 206.28 ms (budget 1000 ms), audit clean (28 quarters), differential match"," "
     ]],
     [27,27,[
-      " - NUDGED Evaluator at 04:54Z: `Awaited: PASS or FAIL on b09fb485c3e08608578086895e4884037a899cb2` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min.","-- Optimizer HANDOFF at 04:56:03Z (module stage-3/policy.py, 13f5453); Builder BUILD bbf571d130ddbd5f7e25041961cf921fa7a905dd at 04:58:27Z takes the module unchanged, POLICY_SWITCH=optimized (claimed +57.123% standard); Evaluator PASS on b09fb48 at 05:00:08Z; Verifier ACCEPT on bbf571d1 at 05:00:29Z (`Not run: none`, C1..C12 pass; shipped checks 12/12 stage 3). — waiting for Evaluator verdict on bbf571d1.","+- Optimizer HANDOFF at 04:56:03Z (module stage-3/policy.py, 13f5453); Builder BUILD bbf571d130ddbd5f7e25041961cf921fa7a905dd at 04:58:27Z takes the module unchanged, POLICY_SWITCH=optimized (claimed +57.123% standard); Evaluator PASS on b09fb48 at 05:00:08Z; Verifier ACCEPT on bbf571d1 at 05:00:29Z (`Not run: none`, C1..C12 pass; shipped checks 26/26). — waiting for Evaluator verdict on bbf571d1."," - NUDGED Evaluator at 05:16Z: `Awaited: PASS or FAIL on bbf571d130ddbd5f7e25041961cf921fa7a905dd` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min.","+- Evaluator PASS on bbf571d1 at 05:30:29Z. `next` = CLOSE:bbf571d1 ACCEPT and PASS on the latest BUILD. Tree clean; `git diff --quiet cf1e5c0 HEAD -- stage-1/` exit 0; `git diff --quiet 6f5f50bb HEAD -- stage-2/` exit 0; `git diff --quiet bbf571d1 HEAD -- stage-3/` exit 0. — closed stage 3."," ",
+      " - NUDGED Evaluator at 04:54Z: `Awaited: PASS or FAIL on b09fb485c3e08608578086895e4884037a899cb2` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min.","-- Optimizer HANDOFF at 04:56:03Z (module stage-3/policy.py, 13f5453); Builder BUILD bbf571d130ddbd5f7e25041961cf921fa7a905dd at 04:58:27Z takes the module unchanged, POLICY_SWITCH=optimized (claimed +57.123% standard); Evaluator PASS on b09fb48 at 05:00:08Z; Verifier ACCEPT on bbf571d1 at 05:00:29Z (`Not run: none`, C1..C12 pass; shipped checks 12/12 stage 3). — waiting for Evaluator verdict on bbf571d1.","+- Optimizer HANDOFF at 04:56:03Z (module stage-3/policy.py, 13f5453); Builder BUILD bbf571d130ddbd5f7e25041961cf921fa7a905dd at 04:58:27Z takes the module unchanged, POLICY_SWITCH=optimized (claimed +57.123% standard); Evaluator PASS on b09fb48 at 05:00:08Z; Verifier ACCEPT on bbf571d1 at 05:00:29Z (`Not run: none`, C1..C12 pass; shipped checks 26/26). — waiting for Evaluator verdict on bbf571d1."," - NUDGED Evaluator at 05:16Z: `Awaited: PASS or FAIL on bbf571d130ddbd5f7e25041961cf921fa7a905dd` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min.","+- Evaluator PASS on bbf571d1 at 05:30:29Z. `next` = CLOSE:bbf571d1 ACCEPT and PASS on the latest BUILD. Tree clean; `git diff --quiet cf1e5c0 HEAD -- stage-1/` exit 0; `git diff --quiet 6f5f50bb HEAD -- stage-2/` exit 0; `git diff --quiet bbf571d1 HEAD -- stage-3/` exit 0. — closed stage 3."," "
     ]],
     [34,35,[
-      " ## Expected next record","-PASS or FAIL from Evaluator on bbf571d1","+CONTRACT from all four (stage 4)"," ",
+      " ## Expected next record","-PASS or FAIL from Evaluator on bbf571d1","+CONTRACT from all four (stage 4)"," "
     ]],
     [40,41,[
-      " ## Outcome","-open","+closed",
-    ]],
-  ],
+      " ## Outcome","-open","+closed"
+    ]]
+  ]
 },
 "b21aceedf0abb3a826d372f549a39918f39e60da":{
   "stage-4/.gitignore":[
     [0,1,[
-      "+__pycache__/","+*.pyc","+data/",
-    ]],
+      "+__pycache__/","+*.pyc","+data/"
+    ]]
   ],
   "stage-4/Dockerfile":[
     [0,1,[
-      "+FROM python:3.12-slim","+","+WORKDIR /app","+COPY . /app","+","+ENV PORT=8000","+ENV DATA_DIR=/app/data","+EXPOSE 8000","+","+CMD [\"python3\", \"serve.py\"]",
-    ]],
+      "+FROM python:3.12-slim","+","+WORKDIR /app","+COPY . /app","+","+ENV PORT=8000","+ENV DATA_DIR=/app/data","+EXPOSE 8000","+","+CMD [\"python3\", \"serve.py\"]"
+    ]]
   ],
   "stage-4/INTERFACE.md":[
     [0,1,[
@@ -3377,25 +3451,25 @@ const traceHunks={
       "+`{\"deployment_id\": str, \"ecosystem\": str, \"package\": str, \"version\": str}`.","+Version text is the released spelling (never yanked); deterministic order by","+`deployment_id`, then `ecosystem`, then `package` (contract; service echoes returned order).","+","+Service validates stage-3 rule 3 and rule 4:","+- Deployment not frozen on plan day, windows include day mod 7, package installed, target","+  released and not yanked, strictly newer in ecosystem order, at most one upgrade per","+  `(deployment_id, ecosystem, package)`, slot cost <= `slots` (shared non-plain","+  `(ecosystem, package, target version)` group = one slot; each plain upgrade = one slot).","+- Requirements: for each deployment, apply all its plan upgrades together; every",
       "+  requirement listed by an upgraded package's new release and every requirement on an","+  upgraded package (from any run package's final release) must hold (required package run","+  at final version inside the range).","+- Rule 4: if slot cost < `slots`, no set of upgrades of one deployment which rule 3 allows","+  to be added to the plan together (slot budget, at most one per package, non-frozen","+  windowed release targets, requirement consistency) would close an open exposure of that","+  deployment.","+","+## Fallback","+",
       "+The stage-3 starting policy: stage-2 starting policy walk, but an upgrade is added only when","+rule 3 allows it in the plan; target is the oldest closing non-yanked release rule 3 allows;","+walk restarts after each added upgrade. When a walk adds nothing, take the first ranked","+exposure whose deployment can be closed by a set of upgrades rule 3 allows together, add a","+set with the fewest upgrades, and walk again; stop when none. Implemented in","+`stage-3/app/policy_runner.py`. Used when switch is `reference`, or module raises, times","+out, or returns a malformed/illegal plan.","+","+## Switch","+",
-      "+`POLICY_SWITCH` in `stage-3/app/config.py`; values `\"reference\"` or `\"optimized\"`.","+","+## Files","+","+- Builder: `stage-3/Dockerfile`, `stage-3/RUN.md`, `stage-3/serve.py`, `stage-3/app/**`,","+  `stage-3/selftest.py`","+- Optimizer: `stage-3/policy.py`, `stage-3/test_policy_interface.py`",
-    ]],
+      "+`POLICY_SWITCH` in `stage-3/app/config.py`; values `\"reference\"` or `\"optimized\"`.","+","+## Files","+","+- Builder: `stage-3/Dockerfile`, `stage-3/RUN.md`, `stage-3/serve.py`, `stage-3/app/**`,","+  `stage-3/selftest.py`","+- Optimizer: `stage-3/policy.py`, `stage-3/test_policy_interface.py`"
+    ]]
   ],
   "stage-4/RUN.md":[
     [0,1,[
       "+# Exposure stage 3 - build and run","+","+Build the image:","+","+```sh","+docker build -t exposure-stage3 stage-3","+```","+","+Start the service (the service listens on `$PORT`, default 8000; state is stored under","+`$DATA_DIR`, default `/app/data`, inside the container filesystem so it survives restarts",
       "+of the same container):","+","+```sh","+docker run --rm -p 8000:8000 -e PORT=8000 exposure-stage3","+```","+","+Health check and operations dashboard (dashboard needs no token):","+","+```sh","+curl -s http://127.0.0.1:8000/health",
-      "+open http://127.0.0.1:8000/dashboard","+```","+","+Without Docker (Python 3.12 standard library only):","+","+```sh","+PORT=8000 DATA_DIR=./data python3 stage-3/serve.py","+```","+","+Policy switch: `stage-3/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`.",
-    ]],
+      "+open http://127.0.0.1:8000/dashboard","+```","+","+Without Docker (Python 3.12 standard library only):","+","+```sh","+PORT=8000 DATA_DIR=./data python3 stage-3/serve.py","+```","+","+Policy switch: `stage-3/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`."
+    ]]
   ],
   "stage-4/app/__init__.py":[
     [0,1,[
-      "+\"\"\"Exposure stage 1 service package.\"\"\"",
-    ]],
+      "+\"\"\"Exposure stage 1 service package.\"\"\""
+    ]]
   ],
   "stage-4/app/config.py":[
     [0,1,[
-      "+\"\"\"Configuration switch between the reference policy and the optimized policy module.","+","+POLICY_SWITCH is a constant in code.  \"reference\" uses the stage-2 starting policy","+implemented in the service; \"optimized\" calls stage-2/policy.py and falls back to the","+reference policy if the module fails, is slow, or returns an illegal plan.","+\"\"\"","+","+POLICY_SWITCH = \"optimized\"",
-    ]],
+      "+\"\"\"Configuration switch between the reference policy and the optimized policy module.","+","+POLICY_SWITCH is a constant in code.  \"reference\" uses the stage-2 starting policy","+implemented in the service; \"optimized\" calls stage-2/policy.py and falls back to the","+reference policy if the module fails, is slow, or returns an illegal plan.","+\"\"\"","+","+POLICY_SWITCH = \"optimized\""
+    ]]
   ],
   "stage-4/app/dashboard.py":[
     [0,1,[
@@ -3443,14 +3517,14 @@ const traceHunks={
       "+        return;","+      }","+      hideError();","+      renderExposures(Array.isArray(page.exposures) ? page.exposures : []);","+      fleet.hidden = false;","+      loaded = true;","+      statusEl.textContent = \"Exposures loaded.\";","+    } catch (err) {","+      if (mine !== sequence) {","+        return;",
       "+      }","+      showError(err && err.message ? err.message : \"Could not load exposures.\");","+    }","+  }","+","+  openButton.addEventListener(\"click\", loadFleet);","+  refreshButton.addEventListener(\"click\", loadFleet);","+  ecoSelect.addEventListener(\"change\", function () {","+    if (loaded) {","+      reloadExposures();",
       "+    }","+  });","+  tokenInput.addEventListener(\"keydown\", function (event) {","+    if (event.key === \"Enter\") {","+      loadFleet();","+    }","+  });","+","+  clearFleet();","+  errorBox.hidden = true;",
-      "+})();","+<\/script>","+<\/body>","+<\/html>","+\"\"\"",
-    ]],
+      "+})();","+<\/script>","+<\/body>","+<\/html>","+\"\"\""
+    ]]
   ],
   "stage-4/app/errors.py":[
     [0,1,[
       "+\"\"\"API errors.\"\"\"","+","+","+class ApiError(Exception):","+    def __init__(self, status, code, message):","+        super().__init__(message)","+        self.status = status","+        self.code = code","+        self.message = message","+",
-      "+    def body(self):","+        return {\"error\": {\"code\": self.code, \"message\": self.message}}","+","+","+def validation_failed(message=\"validation failed\"):","+    return ApiError(422, \"validation_failed\", message)",
-    ]],
+      "+    def body(self):","+        return {\"error\": {\"code\": self.code, \"message\": self.message}}","+","+","+def validation_failed(message=\"validation failed\"):","+    return ApiError(422, \"validation_failed\", message)"
+    ]]
   ],
   "stage-4/app/persistence.py":[
     [0,1,[
@@ -3465,8 +3539,8 @@ const traceHunks={
       "+        return self.seq","+","+    def wal_size(self):","+        try:","+            return os.fstat(self.wal_fd).st_size","+        except OSError:","+            return 0","+","+    def save_snapshot(self, state_dict, seq=None):","+        \"\"\"Atomically replace the snapshot and truncate the WAL.\"\"\"",
       "+        if seq is None:","+            seq = self.seq + 1","+        self.seq = seq","+        doc = {\"seq\": seq, \"state\": state_dict}","+        data = json.dumps(doc, separators=(\",\", \":\"), ensure_ascii=False).encode(\"utf-8\")","+        tmp = self.state_path + \".tmp\"","+        with open(tmp, \"wb\") as handle:","+            handle.write(data)","+            handle.flush()","+            os.fsync(handle.fileno())",
       "+        os.replace(tmp, self.state_path)","+        try:","+            dir_fd = os.open(self.data_dir, os.O_RDONLY)","+            try:","+                os.fsync(dir_fd)","+            finally:","+                os.close(dir_fd)","+        except OSError:","+            pass","+        try:",
-      "+            os.close(self.wal_fd)","+        except OSError:","+            pass","+        self._open_wal(truncate=True)","+        try:","+            os.fsync(self.wal_fd)","+        except OSError:","+            pass",
-    ]],
+      "+            os.close(self.wal_fd)","+        except OSError:","+            pass","+        self._open_wal(truncate=True)","+        try:","+            os.fsync(self.wal_fd)","+        except OSError:","+            pass"
+    ]]
   ],
   "stage-4/app/policy_runner.py":[
     [0,1,[
@@ -3550,8 +3624,8 @@ const traceHunks={
       "+            sys.modules[\"exposure_policy_s3\"] = module","+            spec.loader.exec_module(module)","+            function = getattr(module, \"plan_upgrades\", None)","+            if not callable(function):","+                function = getattr(module, \"build_plan\", None)","+            if not callable(function):","+                self._load_error = \"policy module has no plan_upgrades or build_plan\"","+                return","+            self._module = module","+            self._function = function",
       "+        except Exception as exc:  # noqa: BLE001","+            self._load_error = str(exc)","+","+    def call(self, snapshot):","+        self._load()","+        if self._module is None or self._function is None:","+            raise RuntimeError(self._load_error or \"policy module unavailable\")","+        function = self._function","+        holder = {}","+",
       "+        def run():","+            try:","+                holder[\"value\"] = function(snapshot)","+            except BaseException as exc:  # noqa: BLE001","+                holder[\"error\"] = exc","+","+        started = time.monotonic()","+        thread = threading.Thread(target=run, name=\"policy-call\", daemon=True)","+        thread.start()","+        thread.join(POLICY_WAIT_SECONDS)",
-      "+        if thread.is_alive():","+            raise TimeoutError(\"policy module exceeded the wait limit\")","+        if \"error\" in holder:","+            raise RuntimeError(str(holder[\"error\"]))","+        if time.monotonic() - started > POLICY_WAIT_SECONDS:","+            raise TimeoutError(\"policy module exceeded the wait limit\")","+        return holder.get(\"value\")",
-    ]],
+      "+        if thread.is_alive():","+            raise TimeoutError(\"policy module exceeded the wait limit\")","+        if \"error\" in holder:","+            raise RuntimeError(str(holder[\"error\"]))","+        if time.monotonic() - started > POLICY_WAIT_SECONDS:","+            raise TimeoutError(\"policy module exceeded the wait limit\")","+        return holder.get(\"value\")"
+    ]]
   ],
   "stage-4/app/server.py":[
     [0,1,[
@@ -3565,8 +3639,8 @@ const traceHunks={
       "+    def _send(self, status, body):","+        if status == 204 or body is None:","+            self.send_response(status)","+            self.send_header(\"Content-Length\", \"0\")","+            self.end_headers()","+            return","+        data = json.dumps(body, separators=(\",\", \":\"), ensure_ascii=False).encode(\"utf-8\")","+        self.send_response(status)","+        self.send_header(\"Content-Type\", \"application/json\")","+        self.send_header(\"Content-Length\", str(len(data)))",
       "+        self.end_headers()","+        self.wfile.write(data)","+","+    def _send_html(self, status, html):","+        data = html.encode(\"utf-8\")","+        self.send_response(status)","+        self.send_header(\"Content-Type\", \"text/html; charset=utf-8\")","+        self.send_header(\"Content-Length\", str(len(data)))","+        self.end_headers()","+        self.wfile.write(data)",
       "+","+","+def main():","+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))","+    port = int(os.environ.get(\"PORT\", \"8000\"))","+    data_dir = os.environ.get(\"DATA_DIR\") or os.path.join(root, \"data\")","+    service = Service(data_dir)","+    server = ExposureHTTPServer((\"0.0.0.0\", port), ExposureHandler)","+    server.service = service","+    try:",
-      "+        server.serve_forever(poll_interval=0.2)","+    except KeyboardInterrupt:","+        pass","+    finally:","+        server.server_close()",
-    ]],
+      "+        server.serve_forever(poll_interval=0.2)","+    except KeyboardInterrupt:","+        pass","+    finally:","+        server.server_close()"
+    ]]
   ],
   "stage-4/app/state.py":[
     [0,1,[
@@ -3799,8 +3873,8 @@ const traceHunks={
       "+            if op is not None or idem is not None:","+                self.store.append({\"op\": op, \"idem\": idem})","+                if self.store.wal_size() > Store.COMPACT_BYTES:","+                    self.store.save_snapshot(self.export_state_dict())","+            return status, response","+        except ApiError as exc:","+            return exc.status, exc.body()","+        except Exception:","+            return 500, {\"error\": {\"code\": \"internal_error\", \"message\": \"internal error\"}}","+",
       "+    def is_ops_token(self, headers):","+        with self.lock:","+            auth = headers.get(\"Authorization\")","+            if type(auth) is not str:","+                return False","+            parts = auth.split(\" \", 1)","+            if len(parts) != 2 or parts[0].lower() != \"bearer\" or not parts[1]:","+                return False","+            return self.token_to_caller.get(parts[1]) == (\"ops\", None)","+",
       "+    def _authenticate(self, headers):","+        auth = headers.get(\"Authorization\")","+        if type(auth) is not str:","+            raise ApiError(401, \"unauthenticated\", \"missing token\")","+        parts = auth.split(\" \", 1)","+        if len(parts) != 2 or parts[0].lower() != \"bearer\" or not parts[1]:","+            raise ApiError(401, \"unauthenticated\", \"missing token\")","+        caller = self.token_to_caller.get(parts[1])","+        if caller is None:","+            raise ApiError(401, \"unauthenticated\", \"unknown token\")",
-      "+        return caller",
-    ]],
+      "+        return caller"
+    ]]
   ],
   "stage-4/app/versions.py":[
     [0,1,[
@@ -3821,8 +3895,8 @@ const traceHunks={
       "+    if not _is_ascii(text):","+        return None","+    return _ORDERS[ecosystem](text)","+","+","+def parse_version(text):","+    \"\"\"Backward-compatible plain parser (used by old references).\"\"\"","+    return version_order(\"plain\", text)","+","+",
       "+def parse_ranges(ranges, ecosystem):","+    \"\"\"Convert raw ranges into (introduced_order|None, fixed_order|None) pairs.\"\"\"","+    out = []","+    for item in ranges:","+        intro = item[\"introduced\"]","+        fixed = item[\"fixed\"]","+        out.append((","+            version_order(ecosystem, intro) if intro is not None else None,","+            version_order(ecosystem, fixed) if fixed is not None else None,","+        ))",
       "+    return out","+","+","+def in_range(order_value, parsed_range):","+    intro, fixed = parsed_range","+    if intro is not None and order_value < intro:","+        return False","+    if fixed is not None and order_value >= fixed:","+        return False","+    return True",
-      "+","+","+def in_ranges(order_value, parsed_ranges):","+    for parsed in parsed_ranges:","+        if in_range(order_value, parsed):","+            return True","+    return False",
-    ]],
+      "+","+","+def in_ranges(order_value, parsed_ranges):","+    for parsed in parsed_ranges:","+        if in_range(order_value, parsed):","+            return True","+    return False"
+    ]]
   ],
   "stage-4/policy.py":[
     [0,1,[
@@ -3947,8 +4021,8 @@ const traceHunks={
       "+                        continue","+                    for k2, v2 in added_keys.items():","+                        eco2, pkg2 = k2.split(\"/\", 1)","+                        plan.append({\"deployment_id\": dep_id, \"ecosystem\": eco2,","+                                     \"package\": pkg2, \"version\": v2})","+                        dep_maps.setdefault(dep_id, {})[k2] = v2","+                    found = True","+                    break","+                if found:","+                    break",
       "+            if found:","+                break","+        if not found:","+            break","+    return plan","+","+","+def make_policy3(**opts):","+    def policy(snap):","+        return build_plan3(snap, opts)",
       "+    return policy","+","+FINAL_STAGE3_OPTS = {","+    \"max_moves_per_dep\": 5,","+    \"per_key_keep\": 1,","+    \"target_cap\": 3,","+    \"version_cap\": 2,","+    \"max_states\": 150,","+    \"composite_inputs\": 6,","+}",
-      "+","+","+def build_plan(snapshot: dict) -> list[dict]:","+    return build_plan3(snapshot, FINAL_STAGE3_OPTS)","+","+","+plan_upgrades = build_plan",
-    ]],
+      "+","+","+def build_plan(snapshot: dict) -> list[dict]:","+    return build_plan3(snapshot, FINAL_STAGE3_OPTS)","+","+","+plan_upgrades = build_plan"
+    ]]
   ],
   "stage-4/selftest.py":[
     [0,1,[
@@ -4020,14 +4094,14 @@ const traceHunks={
       "+        c = h.client","+        check(c.get(‹masked›, ‹masked›)[‹masked›][‹masked›] == ‹masked›, ‹masked›)","+        st, b = c.post(‹masked›, ‹masked›,","+                       {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›}, pkgp_key)","+        check(st == ‹masked› and b[‹masked›][‹masked›] == ‹masked›","+              and b[‹masked›][‹masked›] == ‹masked›, f\"replay? {st} {b}\")","+        # yanked state persists: plan day 8 cannot pick yanked heron 2.0 (none fit? d1/d2","+        # still run 1.9 as scans not carried out; day 8 windowed) -> 2.1","+        status, body = c.post(‹masked›, ‹masked›, {‹masked›: ‹masked›, ‹masked›: ‹masked›}, h.key())","+        check(status == ‹masked›, f\"plan after restart {status} {body}\")",
       "+        check(all(u[‹masked›] == ‹masked› for u in body[‹masked›][‹masked›]","+                  if u[‹masked›] == ‹masked› and u[‹masked›] == ‹masked›),","+              f\"yank persisted {body}\")","+        # stage2 export/import roundtrip","+        doc = c.get(‹masked›)[‹masked›]","+        check(doc[‹masked›] == ‹masked›, ‹masked›)","+        h2 = Harness()","+        try:","+            st, _ = h2.client.request(‹masked›, ‹masked›, body=doc)","+            check(st == ‹masked›, ‹masked›)",
       "+            check(h2.client.get(‹masked›)[‹masked›][‹masked›] == doc[‹masked›],","+                  ‹masked›)","+            st, _ = h2.client.request(‹masked›, ‹masked›, body=doc)","+            check(st == ‹masked›, ‹masked›)","+        finally:","+            h2.close()","+        # invalid import unchanged","+        bad = json.loads(json.dumps(doc))","+        bad[‹masked›][‹masked›] = ‹masked›","+        st, _ = c.request(‹masked›, ‹masked›, body=bad)",
-      "+        check(st == ‹masked›, ‹masked›)","+        print(‹masked›)","+    finally:","+        h.close()","+","+","+if __name__ == ‹masked›:","+    run()",
-    ]],
+      "+        check(st == ‹masked›, ‹masked›)","+        print(‹masked›)","+    finally:","+        h.close()","+","+","+if __name__ == ‹masked›:","+    run()"
+    ]]
   ],
   "stage-4/serve.py":[
     [0,1,[
       "+#!/usr/bin/env python3","+\"\"\"Start the Exposure stage 1 service.\"\"\"","+","+import os","+import sys","+","+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))","+","+from app.server import main  # noqa: E402","+",
-      "+if __name__ == \"__main__\":","+    main()",
-    ]],
+      "+if __name__ == \"__main__\":","+    main()"
+    ]]
   ],
   "stage-4/test_policy_interface.py":[
     [0,1,[
@@ -4122,9 +4196,9 @@ const traceHunks={
       "+        ‹masked›: {","+            ‹masked›: [","+                {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: False, ‹masked›: [","+                    {‹masked›: ‹masked›, ‹masked›: {‹masked›: ‹masked›,","+                                                  ‹masked›: ‹masked›}}]},","+                {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: False, ‹masked›: [","+                    {‹masked›: ‹masked›, ‹masked›: {‹masked›: ‹masked›,","+                                                  ‹masked›: None}}]},","+            ],","+            ‹masked›: [",
       "+                {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: False, ‹masked›: []},","+                {‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: False, ‹masked›: []},","+            ],","+        },","+        ‹masked›: [adv(‹masked›, ‹masked›, ‹masked›,","+                           [{‹masked›: ‹masked›, ‹masked›: ‹masked›}])],","+        ‹masked›: [exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›)],","+    }","+    plan = POLICY.build_plan(snap)","+    assert {u[‹masked›]: u[‹masked›] for u in plan} == {",
       "+        ‹masked›: ‹masked›, ‹masked›: ‹masked›}, plan","+    assert check_plan(snap, plan) == ‹masked›","+","+","+def main():","+    passed = ‹masked›","+    for fn in TESTS:","+        try:","+            fn()","+        except Exception as exc:  # noqa: BLE001",
-      "+            print(f\"FAIL {fn.__name__}: {exc}\")","+        else:","+            passed += ‹masked›","+            print(f\"ok   {fn.__name__}\")","+    print(f\"passed {passed}/{len(TESTS)}\")","+    return ‹masked› if passed == len(TESTS) else ‹masked›","+","+","+if __name__ == ‹masked›:","+    raise SystemExit(main())",
-    ]],
-  ],
+      "+            print(f\"FAIL {fn.__name__}: {exc}\")","+        else:","+            passed += ‹masked›","+            print(f\"ok   {fn.__name__}\")","+    print(f\"passed {passed}/{len(TESTS)}\")","+    return ‹masked› if passed == len(TESTS) else ‹masked›","+","+","+if __name__ == ‹masked›:","+    raise SystemExit(main())"
+    ]]
+  ]
 },
 "0637c8af37a9a1b12dd6b60e76ad71acf7b84018":{
   "factory/ledger-4.md":[
@@ -4132,80 +4206,80 @@ const traceHunks={
       "+# Stage ledger","+","+## Stage","+4","+","+## Stage started: 2026-12-21T05:31:39Z","+","+## Objective: yes","+","+## Requirements",
       "+- [ ] R1: POST /advisories/{id}/amendments and /withdrawal (feed, idempotent); latest ranges/severity/withdrawn from day; withdrawn exposes nothing; amend/withdraw/flag withdrawn is 409 withdrawn; record carries amended_day, withdrawn_day (§Amendments and withdrawals) — Builder — pending","+- [ ] R2: POST /advisories/{id}/exploited optional `since` (0..day, earlier than published_day 409 before_publication; exploited_day=since else day) (§Exploits found late) — Builder — pending","+- [ ] R3: exposures by moment (day then acceptance order): runs at moment, advisory ranges/severity at moment, opened/fix_by rules; open = holds now; as_of shows each day as known now (§Exposures over time) — Builder — pending","+- [ ] R4: late scans up to 14 days behind highest accepted day, lower 409 stale_time; lower-day scan acts only until later scan; last_scan_day highest scan day (§Late scans) — Builder — pending","+- [ ] R5: `known` with `as_of` on GET /exposures and GET /summary: day from as_of to highest accepted day, else 422 after as_of; state as known at end of day known (§Reading what was known) — Builder — pending","+- [ ] R6: POST /acceptances team/ops, until>=day, 404 unknown/other-team deployment, 409 not_exposed, idempotent; accepted exposures carry accepted_until, not overdue, weight 0, rule 4 skips accepted on plan day (§Accepted risk) — Builder/Optimizer — pending","+- [ ] R7: upgrades that fail: deployment keeps what it ran; scanner reports a change only when there is one (§Upgrades that fail) — Builder — pending","+- [ ] R8: POST /_test/import accepts stage-3 export (no amendments/withdrawals/acceptances, prior responses repeated); after import scan before highest day 409 stale_time and `known` below highest day 422 (§Upgrades) — Builder — pending","+- [ ] R9: stage-1, stage-2 and stage-3 requirements continue to apply (§ stage-4 header) — Builder — pending","+- [ ] R10: policy beats the stage-4 starting policy on held quarters with its own fresh seeds — Optimizer — pending",
       "+- [ ] R11: Verifier ACCEPT on a BUILD sha — Verifier — pending","+- [ ] R12: Evaluator PASS on objective, latency and consistency gates — Evaluator — pending","+","+## Decisions","+- Opened stage 4 (last stage): copied `stage-3/` to `stage-4/` (commit b21acee) and posted ASSIGN parts 1/4..4/4 (rendered TASK.md + stage-4 spec) to Builder, Optimizer, Verifier, Evaluator with `Objective: yes`.","+[redacted · local session diagnostic]","+","+## Current sha","+none","+",
-      "+## Expected next record","+CONTRACT from all four","+","+## Fix rounds used","+0","+","+## Outcome","+open",
-    ]],
-  ],
+      "+## Expected next record","+CONTRACT from all four","+","+## Fix rounds used","+0","+","+## Outcome","+open"
+    ]]
+  ]
 },
 "b540af99289a3ea65481ee9a03a73c244683009e":{
   "stage-4/INTERFACE.md":[
     [1,1,[
-      "-# Stage 3 interface (Builder <-> Optimizer)","+# Stage 4 interface (Builder <-> Optimizer)"," ","-Policy module: `stage-3/policy.py` (owned by Optimizer).","-Interface tests: `stage-3/test_policy_interface.py` (owned by Optimizer).","-Everything else under `stage-3/` is owned by Builder.","+Policy module: `stage-4/policy.py` (owned by Optimizer).","+Interface tests: `stage-4/test_policy_interface.py` (owned by Optimizer).","+Everything else under `stage-4/` is owned by Builder."," ",
+      "-# Stage 3 interface (Builder <-> Optimizer)","+# Stage 4 interface (Builder <-> Optimizer)"," ","-Policy module: `stage-3/policy.py` (owned by Optimizer).","-Interface tests: `stage-3/test_policy_interface.py` (owned by Optimizer).","-Everything else under `stage-3/` is owned by Builder.","+Policy module: `stage-4/policy.py` (owned by Optimizer).","+Interface tests: `stage-4/test_policy_interface.py` (owned by Optimizer).","+Everything else under `stage-4/` is owned by Builder."," "
     ]],
     [9,9,[
-      " ```python","-# stage-3/policy.py","+# stage-4/policy.py"," def plan_upgrades(snapshot: dict) -> list[dict]: ...",
+      " ```python","-# stage-3/policy.py","+# stage-4/policy.py"," def plan_upgrades(snapshot: dict) -> list[dict]: ..."
     ]],
     [16,16,[
-      " accepted new `POST /plans` after body/idempotency/stale/state checks. Must return within","-`snapshot[\"budget_ms\"]` ms (400; service stops waiting at 500 ms and uses the fallback).","+`snapshot[\"budget_ms\"]` ms (400; service waits at most 500 ms and falls back to the stage-4","+starting policy)."," ",
+      " accepted new `POST /plans` after body/idempotency/stale/state checks. Must return within","-`snapshot[\"budget_ms\"]` ms (400; service stops waiting at 500 ms and uses the fallback).","+`snapshot[\"budget_ms\"]` ms (400; service waits at most 500 ms and falls back to the stage-4","+starting policy)."," "
     ]],
     [20,21,[
       " ","-Stage-2 snapshot fields remain (`day`, `slots`, `last_day`, `highest_day`, `budget_ms`,","-`teams`, `deployments`, `releases`, `releases_by_package`, `yanks`, `yanked_releases`,","-`advisories`, `open_exposures`, `freezes`, `frozen_deployments`, `scan_summary`, `changes`,","-`change_summary`, `plans`, `plan_summary`, `exposure_summary`) with the stage-3 additions:","-","-- Every release entry in `releases` and `releases_by_package` carries","-  `\"requires\": [{\"package\": str, \"range\": {\"introduced\": str|null, \"fixed\": str|null}}, ...]`","-  (`[]` when none). Requirements are in the release's ecosystem. In","-  `releases_by_package[\"<ecosystem>/<package>\"]`, `requires` is present on each row.",
       "-- Every `open_exposures` entry carries `\"via\": [str, ...]` (top-level package names in","-  package order, no repeats, possibly empty).","-- `deployments[].packages` carry `ecosystem`, `package`, `version` sorted ecosystem then","-  package; `frozen`/`frozen_deployments` describe freezes on plan day; yanked status is on","-  releases/yanks.","+All stage-3 snapshot fields remain (`day`, `slots`, `last_day`, `highest_day`, `budget_ms`,","+`teams`, `deployments`, `releases`/`releases_by_package` with `requires`,","+`yanks`/`yanked_releases`, `advisories`, `open_exposures` with `via`, `freezes`/","+`frozen_deployments`, `scan_summary`, `changes`/`change_summary`, `plans`/`plan_summary`,","+`exposure_summary`), extended for stage 4:",
       "+","+- Each advisory record carries current `ranges`, `severity`, `published_day`,","+  `exploited_day`, plus new stage-4 fields `amended_day` (int|null), `withdrawn_day`","+  (int|null). Withdrawn advisories have `withdrawn_day` <= plan day and expose nothing now.","+- Each open exposure carries `ecosystem`, `package`, `version`, `via`, `opened_day`,","+  `fix_by` (computed with the advisory severity in force on the plan day/read day),","+  `exploited`, `overdue`, plus stage-4 `accepted_until` (int|null; set when an acceptance","+  covers the plan day). Exposures accepted on the plan day are not required by rule 4 and","+  the starting policy skips them.","+- `fix_by` in `open_exposures` uses the advisory's current severity for the plan day.",
-      " ",
+      " "
     ]],
     [40,42,[
       " JSON list of upgrades, each exactly","-`{\"deployment_id\": str, \"ecosystem\": str, \"package\": str, \"version\": str}`.","-Version text is the released spelling (never yanked); deterministic order by","-`deployment_id`, then `ecosystem`, then `package` (contract; service echoes returned order).","-","-Service validates stage-3 rule 3 and rule 4:","-- Deployment not frozen on plan day, windows include day mod 7, package installed, target","-  released and not yanked, strictly newer in ecosystem order, at most one upgrade per","-  `(deployment_id, ecosystem, package)`, slot cost <= `slots` (shared non-plain","-  `(ecosystem, package, target version)` group = one slot; each plain upgrade = one slot).",
       "-- Requirements: for each deployment, apply all its plan upgrades together; every","-  requirement listed by an upgraded package's new release and every requirement on an","-  upgraded package (from any run package's final release) must hold (required package run","-  at final version inside the range).","-- Rule 4: if slot cost < `slots`, no set of upgrades of one deployment which rule 3 allows","-  to be added to the plan together (slot budget, at most one per package, non-frozen","-  windowed release targets, requirement consistency) would close an open exposure of that","-  deployment.","+`{\"deployment_id\": str, \"ecosystem\": str, \"package\": str, \"version\": str}` (released,","+non-yanked spelling). The service validates stage-3 rule 3 (windows/non-frozen, installed",
-      "+package, released non-yanked strictly newer, one per deployment+ecosystem+package, shared","+slot cost <= slots, dependency requirements after the deployment's upgrades together),","+rules out exposures accepted on the plan day from rule 4, and enforces stage-3 rule 4 over","+unaccepted open exposures."," ",
+      "+package, released non-yanked strictly newer, one per deployment+ecosystem+package, shared","+slot cost <= slots, dependency requirements after the deployment's upgrades together),","+rules out exposures accepted on the plan day from rule 4, and enforces stage-3 rule 4 over","+unaccepted open exposures."," "
     ]],
     [60,51,[
       " ","-The stage-3 starting policy: stage-2 starting policy walk, but an upgrade is added only when","-rule 3 allows it in the plan; target is the oldest closing non-yanked release rule 3 allows;","-walk restarts after each added upgrade. When a walk adds nothing, take the first ranked","-exposure whose deployment can be closed by a set of upgrades rule 3 allows together, add a","-set with the fewest upgrades, and walk again; stop when none. Implemented in","-`stage-3/app/policy_runner.py`. Used when switch is `reference`, or module raises, times","-out, or returns a malformed/illegal plan.","+Stage-4 starting policy: stage-3 starting policy with every open exposure accepted on the","+plan day left off the list. Implemented in `stage-4/app/policy_runner.py`. Used when switch",
-      "+is `reference`, or module raises/times out/returns a malformed or illegal plan."," ",
+      "+is `reference`, or module raises/times out/returns a malformed or illegal plan."," "
     ]],
     [70,57,[
-      " ","-`POLICY_SWITCH` in `stage-3/app/config.py`; values `\"reference\"` or `\"optimized\"`.","+`POLICY_SWITCH` in `stage-4/app/config.py`; values `\"reference\"` or `\"optimized\"`."," ",
+      " ","-`POLICY_SWITCH` in `stage-3/app/config.py`; values `\"reference\"` or `\"optimized\"`.","+`POLICY_SWITCH` in `stage-4/app/config.py`; values `\"reference\"` or `\"optimized\"`."," "
     ]],
     [74,61,[
-      " ","-- Builder: `stage-3/Dockerfile`, `stage-3/RUN.md`, `stage-3/serve.py`, `stage-3/app/**`,","-  `stage-3/selftest.py`","-- Optimizer: `stage-3/policy.py`, `stage-3/test_policy_interface.py`","+- Builder: `stage-4/Dockerfile`, `stage-4/RUN.md`, `stage-4/serve.py`, `stage-4/app/**`,","+  `stage-4/selftest.py`","+- Optimizer: `stage-4/policy.py`, `stage-4/test_policy_interface.py`",
-    ]],
-  ],
+      " ","-- Builder: `stage-3/Dockerfile`, `stage-3/RUN.md`, `stage-3/serve.py`, `stage-3/app/**`,","-  `stage-3/selftest.py`","-- Optimizer: `stage-3/policy.py`, `stage-3/test_policy_interface.py`","+- Builder: `stage-4/Dockerfile`, `stage-4/RUN.md`, `stage-4/serve.py`, `stage-4/app/**`,","+  `stage-4/selftest.py`","+- Optimizer: `stage-4/policy.py`, `stage-4/test_policy_interface.py`"
+    ]]
+  ]
 },
 "102604d8db3ebcdbf787669eeee66fa6bb8b8f1c":{
   "stage-4/policy.py":[
     [295,295,[
-      "             continue","+        if a.get(\"withdrawn_day\") is not None:","+            continue","         eco = a.get(\"ecosystem\", \"plain\")",
+      "             continue","+        if a.get(\"withdrawn_day\") is not None:","+            continue","         eco = a.get(\"ecosystem\", \"plain\")"
     ]],
     [637,639,[
       " ","+def _exposure_value4(crit, adv, day, due, accepted_until=None):","+    total = 0.0","+    explo = adv[\"exploited_day\"]","+    sev = adv[\"severity\"]","+    p = adv[\"likelihood\"] / 1000.0","+    for t in range(day, day + HORIZON_DAYS):","+        if accepted_until is not None and t <= accepted_until:","+            continue","+        mult = 10 if explo is not None and explo <= t else 1",
-      "+        if t > due:","+            mult *= 5","+        w = crit * sev * mult","+        if explo is None and p > 0 and t > day:","+            w *= 1.0 + p","+        total += w","+    return int(round(total))","+","+"," class Day3:",
+      "+        if t > due:","+            mult *= 5","+        w = crit * sev * mult","+        if explo is None and p > 0 and t > day:","+            w *= 1.0 + p","+        total += w","+    return int(round(total))","+","+"," class Day3:"
     ]],
     [653,673,[
       "         self.reqs = {}","+        self.accepted_until = {}","+        for acc in snap.get(\"acceptances\") or ():","+            if isinstance(acc, dict):","+                dep_id = acc.get(\"deployment_id\")","+                adv_id = acc.get(\"advisory_id\")","+                frm = acc.get(\"from\", acc.get(\"day\"))","+                until = acc.get(\"until\")","+                if isinstance(dep_id, str) and isinstance(adv_id, str) and \\","+                        isinstance(frm, int) and isinstance(until, int) and \\",
       "+                        frm <= self.day <= until:","+                    k = (dep_id, adv_id)","+                    if until > self.accepted_until.get(k, -1):","+                        self.accepted_until[k] = until","+        for e in snap.get(\"open_exposures\") or ():","+            if isinstance(e, dict):","+                au = e.get(\"accepted_until\")","+                if isinstance(au, int) and au >= self.day:","+                    k = (e.get(\"deployment_id\"), e.get(\"advisory_id\"))","+                    if isinstance(k[0], str) and isinstance(k[1], str) and \\",
-      "+                            au > self.accepted_until.get(k, -1):","+                        self.accepted_until[k] = au","         raw = snap.get(\"releases\")",
+      "+                            au > self.accepted_until.get(k, -1):","+                        self.accepted_until[k] = au","         raw = snap.get(\"releases\")"
     ]],
     [730,771,[
-      " ","+    def accepted_on(self, dep_id, adv_id, day):","+        until = self.accepted_until.get((dep_id, adv_id))","+        return until is not None and until >= day","+","     def value_map(self, dep_id, upgrades_map):",
+      " ","+    def accepted_on(self, dep_id, adv_id, day):","+        until = self.accepted_until.get((dep_id, adv_id))","+        return until is not None and until >= day","+","     def value_map(self, dep_id, upgrades_map):"
     ]],
     [754,799,[
-      "                     continue","+                acc_until = None","                 if cur_in:",
+      "                     continue","+                acc_until = None","                 if cur_in:"
     ]],
     [757,803,[
-      "                     due = e[\"fix_by\"] if e else _fix_by(day, adv[\"severity\"])","+                    acc_until = self.accepted_until.get((dep_id, adv[\"id\"]))","                 else:","                     due = _fix_by(day, adv[\"severity\"])","-                val = _exposure_value(crit, adv, day, due)","+                val = _exposure_value4(crit, adv, day, due, acc_until)","                 net += val if cur_in and not tgt_in else -val",
+      "                     due = e[\"fix_by\"] if e else _fix_by(day, adv[\"severity\"])","+                    acc_until = self.accepted_until.get((dep_id, adv[\"id\"]))","                 else:","                     due = _fix_by(day, adv[\"severity\"])","-                val = _exposure_value(crit, adv, day, due)","+                val = _exposure_value4(crit, adv, day, due, acc_until)","                 net += val if cur_in and not tgt_in else -val"
     ]],
     [1161,1208,[
-      "                     continue","+                if st.accepted_on(dep_id, e[\"advisory_id\"], st.day):","+                    continue","                 closers = [v for v in st.targets.get(key, ())",
-    ]],
+      "                     continue","+                if st.accepted_on(dep_id, e[\"advisory_id\"], st.day):","+                    continue","                 closers = [v for v in st.targets.get(key, ())"
+    ]]
   ],
   "stage-4/test_policy_interface.py":[
     [1,1,[
-      " #!/usr/bin/env python3","-‹masked›","+‹masked›"," "," ‹masked›","-‹masked›","+‹masked›"," ‹masked›",
+      " #!/usr/bin/env python3","-‹masked›","+‹masked›"," "," ‹masked›","-‹masked›","+‹masked›"," ‹masked›"
     ]],
     [256,256,[
-      "                     advisories.append(b)","-    advs = {a[‹masked›]: a for a in advisories}","+    advs = {a[‹masked›]: a for a in advisories","+            if a.get(‹masked›) is None}","     pairs = set()",
+      "                     advisories.append(b)","-    advs = {a[‹masked›]: a for a in advisories}","+    advs = {a[‹masked›]: a for a in advisories","+            if a.get(‹masked›) is None}","     pairs = set()"
     ]],
     [341,342,[
-      "         for e in snap.get(‹masked›) or ():","+            au = e.get(‹masked›)","+            if isinstance(au, int) and au >= day:","+                continue","             dep_id = e[‹masked›]",
+      "         for e in snap.get(‹masked›) or ():","+            au = e.get(‹masked›)","+            if isinstance(au, int) and au >= day:","+                continue","             dep_id = e[‹masked›]"
     ]],
     [904,908,[
       " ","+@test","+def test_accepted_exposure_is_not_prioritised_on_plan_day():","+    snap = {","+        ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+        ‹masked›: [","+            dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)], criticality=‹masked›),","+            dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›)], criticality=‹masked›),","+        ],","+        ‹masked›: [rel(‹masked›, ‹masked›, ‹masked›), rel(‹masked›, ‹masked›, ‹masked›),",
@@ -4217,117 +4291,117 @@ const traceHunks={
       "+    snap = base_plain_snapshot(","+        day=‹masked›, slots=‹masked›,","+        open_exposures=[{**exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, fix_by=‹masked›),","+                         ‹masked›: ‹masked›}],","+        acceptances=[{‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                      ‹masked›: ‹masked›, ‹masked›: ‹masked›}])","+    plan = POLICY.build_plan(snap)","+    assert plan == [], plan","+    check_plan(snap, plan)","+",
       "+","+@test","+def test_withdrawn_advisory_is_not_considered():","+    snap = {","+        ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+        ‹masked›: [dep(‹masked›, [(‹masked›, ‹masked›, ‹masked›),","+                                   (‹masked›, ‹masked›, ‹masked›)])],","+        ‹masked›: [rel(‹masked›, ‹masked›, ‹masked›), rel(‹masked›, ‹masked›, ‹masked›),","+                     rel(‹masked›, ‹masked›, ‹masked›), rel(‹masked›, ‹masked›, ‹masked›)],","+        ‹masked›: [",
       "+            {**adv(‹masked›, ‹masked›, ‹masked›,","+                   [{‹masked›: ‹masked›, ‹masked›: ‹masked›}], severity=‹masked›),","+             ‹masked›: ‹masked›},","+            adv(‹masked›, ‹masked›, ‹masked›, [{‹masked›: ‹masked›, ‹masked›: ‹masked›}],","+                severity=‹masked›),","+        ],","+        ‹masked›: [exp(‹masked›, ‹masked›, ‹masked›, ‹masked›, ‹masked›, fix_by=‹masked›)],","+    }","+    plan = POLICY.build_plan(snap)","+    assert plan == [{‹masked›: ‹masked›, ‹masked›: ‹masked›,",
-      "+                     ‹masked›: ‹masked›, ‹masked›: ‹masked›}], plan","+    check_plan(snap, plan)","+","+"," def main():",
-    ]],
-  ],
+      "+                     ‹masked›: ‹masked›, ‹masked›: ‹masked›}], plan","+    check_plan(snap, plan)","+","+"," def main():"
+    ]]
+  ]
 },
 "526d76af03eeb35df157e57113434628ea90f7f7":{
   "stage-4/policy.py":[
     [837,837,[
-      "             options = []","-            if dep_key not in locked and dep_key in running:","+            if dep_key not in locked and dep_key not in state and dep_key in running:","                 eco_d = dep_key.split(\"/\", 1)[0]",
+      "             options = []","-            if dep_key not in locked and dep_key in running:","+            if dep_key not in locked and dep_key not in state and dep_key in running:","                 eco_d = dep_key.split(\"/\", 1)[0]"
     ]],
     [846,846,[
-      "                         options.append((dep_key, v))","-            if holder not in locked and holder in running:","+            if holder not in locked and holder not in state and holder in running:","                 eco_h = holder.split(\"/\", 1)[0]",
-    ]],
-  ],
+      "                         options.append((dep_key, v))","-            if holder not in locked and holder in running:","+            if holder not in locked and holder not in state and holder in running:","                 eco_h = holder.split(\"/\", 1)[0]"
+    ]]
+  ]
 },
 "2f1cefce69f70112987724b85c5d6bda383ea2a7":{
   "stage-4/RUN.md":[
     [1,1,[
-      "-# Exposure stage 3 - build and run","+# Exposure stage 4 - build and run"," ",
+      "-# Exposure stage 3 - build and run","+# Exposure stage 4 - build and run"," "
     ]],
     [5,5,[
-      " ```sh","-docker build -t exposure-stage3 stage-3","+docker build -t exposure-stage4 stage-4"," ```",
+      " ```sh","-docker build -t exposure-stage3 stage-3","+docker build -t exposure-stage4 stage-4"," ```"
     ]],
     [13,13,[
-      " ```sh","-docker run --rm -p 8000:8000 -e PORT=8000 exposure-stage3","+docker run --rm -p 8000:8000 -e PORT=8000 exposure-stage4"," ```",
+      " ```sh","-docker run --rm -p 8000:8000 -e PORT=8000 exposure-stage3","+docker run --rm -p 8000:8000 -e PORT=8000 exposure-stage4"," ```"
     ]],
     [26,26,[
-      " ```sh","-PORT=8000 DATA_DIR=./data python3 stage-3/serve.py","+PORT=8000 DATA_DIR=./data python3 stage-4/serve.py"," ```"," ","-Policy switch: `stage-3/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`.","+Policy switch: `stage-4/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`.",
-    ]],
+      " ```sh","-PORT=8000 DATA_DIR=./data python3 stage-3/serve.py","+PORT=8000 DATA_DIR=./data python3 stage-4/serve.py"," ```"," ","-Policy switch: `stage-3/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`.","+Policy switch: `stage-4/app/config.py` defines `POLICY_SWITCH = \"reference\" | \"optimized\"`."
+    ]]
   ],
   "stage-4/app/config.py":[
     [7,7,[
-      " ","-POLICY_SWITCH = \"optimized\"","+POLICY_SWITCH = \"reference\"",
-    ]],
+      " ","-POLICY_SWITCH = \"optimized\"","+POLICY_SWITCH = \"reference\""
+    ]]
   ],
   "stage-4/app/policy_runner.py":[
     [2,2,[
-      " ","+import copy"," import heapq",
+      " ","+import copy"," import heapq"
     ]],
     [28,29,[
-      "         \"exploited_day\": advisory[\"exploited_day\"],","+        \"amended_day\": advisory.get(\"amended_day\"),","+        \"withdrawn_day\": advisory.get(\"withdrawn_day\"),","     }",
+      "         \"exploited_day\": advisory[\"exploited_day\"],","+        \"amended_day\": advisory.get(\"amended_day\"),","+        \"withdrawn_day\": advisory.get(\"withdrawn_day\"),","     }"
     ]],
     [217,220,[
-      "     exposures = []","-    for key in sorted(svc.exposures_open):","-        exp = svc.exposures_open[key]","-        advisory = svc.advisories[exp[\"advisory_id\"]]","+    for exp in svc._plan_exposures(day):","         exposures.append({",
+      "     exposures = []","-    for key in sorted(svc.exposures_open):","-        exp = svc.exposures_open[key]","-        advisory = svc.advisories[exp[\"advisory_id\"]]","+    for exp in svc._plan_exposures(day):","         exposures.append({"
     ]],
     [229,230,[
-      "             \"fix_by\": exp[\"fix_by\"],","-            \"exploited\": advisory[\"exploited_day\"] is not None,","-            \"overdue\": day > exp[\"fix_by\"],","+            \"exploited\": exp[\"exploited\"],","+            \"overdue\": exp[\"overdue\"],","+            \"accepted_until\": exp[\"accepted_until\"],","         })",
+      "             \"fix_by\": exp[\"fix_by\"],","-            \"exploited\": advisory[\"exploited_day\"] is not None,","-            \"overdue\": day > exp[\"fix_by\"],","+            \"exploited\": exp[\"exploited\"],","+            \"overdue\": exp[\"overdue\"],","+            \"accepted_until\": exp[\"accepted_until\"],","         })"
     ]],
     [257,259,[
-      "         \"frozen_deployments\": sorted(frozen),","+        \"acceptances\": copy.deepcopy(svc.acceptances),","+        \"advisory_revisions\": {aid: [{\"seq\": rev[\"seq\"], \"day\": rev[\"day\"],","+                                      \"ranges\": [{\"introduced\": r[\"introduced\"],","+                                                  \"fixed\": r[\"fixed\"]}","+                                                 for r in rev[\"ranges\"]],","+                                      \"severity\": rev[\"severity\"]}","+                                     for rev in svc.advisory_revisions[aid]]","+                               for aid in sorted(svc.advisory_revisions)},","         \"scan_summary\": _scan_summary(svc),",
+      "         \"frozen_deployments\": sorted(frozen),","+        \"acceptances\": copy.deepcopy(svc.acceptances),","+        \"advisory_revisions\": {aid: [{\"seq\": rev[\"seq\"], \"day\": rev[\"day\"],","+                                      \"ranges\": [{\"introduced\": r[\"introduced\"],","+                                                  \"fixed\": r[\"fixed\"]}","+                                                 for r in rev[\"ranges\"]],","+                                      \"severity\": rev[\"severity\"]}","+                                     for rev in svc.advisory_revisions[aid]]","+                               for aid in sorted(svc.advisory_revisions)},","         \"scan_summary\": _scan_summary(svc),"
     ]],
     [269,279,[
-      "     advisory = svc.advisories[exp[\"advisory_id\"]]","+    severity = exp.get(\"severity\", advisory[\"severity\"])","     exploited = advisory[\"exploited_day\"] is not None and advisory[\"exploited_day\"] <= day","     overdue = day > exp[\"fix_by\"]","-    return (dep[\"criticality\"] * advisory[\"severity\"]","+    return (dep[\"criticality\"] * severity","             * (10 if exploited else 1)",
+      "     advisory = svc.advisories[exp[\"advisory_id\"]]","+    severity = exp.get(\"severity\", advisory[\"severity\"])","     exploited = advisory[\"exploited_day\"] is not None and advisory[\"exploited_day\"] <= day","     overdue = day > exp[\"fix_by\"]","-    return (dep[\"criticality\"] * advisory[\"severity\"]","+    return (dep[\"criticality\"] * severity","             * (10 if exploited else 1)"
     ]],
     [535,546,[
-      "     candidates = []","-    for exp in svc.exposures_open.values():","+    exposure_by_key = {}","+    for exp in svc._plan_exposures(day):","         dep_id = exp[\"deployment_id\"]","+        exposure_by_key[(dep_id, exp[\"advisory_id\"])] = exp","+        if exp.get(\"accepted_until\") is not None:","+            continue","         if dep_id in frozen:",
+      "     candidates = []","-    for exp in svc.exposures_open.values():","+    exposure_by_key = {}","+    for exp in svc._plan_exposures(day):","         dep_id = exp[\"deployment_id\"]","+        exposure_by_key[(dep_id, exp[\"advisory_id\"])] = exp","+        if exp.get(\"accepted_until\") is not None:","+            continue","         if dep_id in frozen:"
     ]],
     [655,670,[
-      "                 continue","-            exposure = svc.exposures_open.get((dep_id, info[\"advisory_id\"]))","+            exposure = exposure_by_key.get((dep_id, info[\"advisory_id\"]))","             if exposure is None:",
+      "                 continue","-            exposure = svc.exposures_open.get((dep_id, info[\"advisory_id\"]))","+            exposure = exposure_by_key.get((dep_id, info[\"advisory_id\"]))","             if exposure is None:"
     ]],
     [737,752,[
-      "         plan_info = build_plan_info(svc, upgrades, context)","-        for exp in svc.exposures_open.values():","+        for exp in svc._plan_exposures(day):","+            if exp.get(\"accepted_until\") is not None:","+                continue","             dep_id = exp[\"deployment_id\"]",
-    ]],
+      "         plan_info = build_plan_info(svc, upgrades, context)","-        for exp in svc.exposures_open.values():","+        for exp in svc._plan_exposures(day):","+            if exp.get(\"accepted_until\") is not None:","+                continue","             dep_id = exp[\"deployment_id\"]"
+    ]]
   ],
   "stage-4/app/state.py":[
     [26,26,[
-      " ","-STATE_KEYS = STATE2_KEYS + (\"as_of_min\", \"as_of_base\", \"as_of_history\")","+STATE3_KEYS = STATE2_KEYS + (\"as_of_min\", \"as_of_base\", \"as_of_history\")","+","+STATE_KEYS = STATE3_KEYS + (\"known_min\", \"scan_floor\", \"seq_counter\",","+                            \"accepted_requests\", \"acceptances\")"," ",
+      " ","-STATE_KEYS = STATE2_KEYS + (\"as_of_min\", \"as_of_base\", \"as_of_history\")","+STATE3_KEYS = STATE2_KEYS + (\"as_of_min\", \"as_of_base\", \"as_of_history\")","+","+STATE_KEYS = STATE3_KEYS + (\"known_min\", \"scan_floor\", \"seq_counter\",","+                            \"accepted_requests\", \"acceptances\")"," "
     ]],
     [37,40,[
-      " IDEMPOTENT_ROUTES = {\"tokens\", \"releases\", \"advisories\", \"exploited\", \"scans\",","-                     \"changes\", \"plans\", \"yanks\", \"freezes\"}","+                     \"changes\", \"plans\", \"yanks\", \"freezes\", \"amendments\",","+                     \"withdrawal\", \"acceptances\"}"," ",
+      " IDEMPOTENT_ROUTES = {\"tokens\", \"releases\", \"advisories\", \"exploited\", \"scans\",","-                     \"changes\", \"plans\", \"yanks\", \"freezes\"}","+                     \"changes\", \"plans\", \"yanks\", \"freezes\", \"amendments\",","+                     \"withdrawal\", \"acceptances\"}"," "
     ]],
     [55,59,[
-      "     \"freezes\": {\"team\", \"ops\"},","+    \"amendments\": {\"feed\"},","+    \"withdrawal\": {\"feed\"},","+    \"acceptances\": {\"team\", \"ops\"},"," }",
+      "     \"freezes\": {\"team\", \"ops\"},","+    \"amendments\": {\"feed\"},","+    \"withdrawal\": {\"feed\"},","+    \"acceptances\": {\"team\", \"ops\"},"," }"
     ]],
     [70,77,[
-      "     (\"POST\", \"/freezes\"): \"freezes\",","+    (\"POST\", \"/acceptances\"): \"acceptances\","," }",
+      "     (\"POST\", \"/freezes\"): \"freezes\",","+    (\"POST\", \"/acceptances\"): \"acceptances\","," }"
     ]],
     [83,91,[
       "     if len(segments) == 4 and segments[0] == \"\" and segments[1] == \"advisories\" \\","-            and segments[3] == \"exploited\" and method == \"POST\" and segments[2]:","-        return \"exploited\", {\"advisory_id\": segments[2]}","+            and method == \"POST\" and segments[2]:","+        if segments[3] == \"exploited\":","+            return \"exploited\", {\"advisory_id\": segments[2]}","+        if segments[3] == \"amendments\":","+            return \"amendments\", {\"advisory_id\": segments[2]}","+        if segments[3] == \"withdrawal\":","+            return \"withdrawal\", {\"advisory_id\": segments[2]}",
-      "     if len(segments) == 3 and segments[0] == \"\" and segments[1] == \"advisories\" \\",
+      "     if len(segments) == 3 and segments[0] == \"\" and segments[1] == \"advisories\" \\"
     ]],
     [228,241,[
-      " ","-def validate_body(route, body):","+def validate_body(route, body, advisory=None):","     if route == \"releases\":",
+      " ","-def validate_body(route, body):","+def validate_body(route, body, advisory=None):","     if route == \"releases\":"
     ]],
     [248,261,[
       "     elif route == \"exploited\":","+        _check_object(body, (\"day\",), (\"since\",))","+        _check_day(body[\"day\"])","+        if \"since\" in body:","+            _check_int_range(body[\"since\"], 0, body[\"day\"])","+    elif route == \"amendments\":","+        _check_object(body, (\"day\",), (\"ranges\", \"severity\"))","+        _check_day(body[\"day\"])","+        if \"ranges\" not in body and \"severity\" not in body:","+            validation_failed(\"an amendment needs ranges or severity\")",
       "+        ecosystem = advisory[\"ecosystem\"] if advisory is not None else \"plain\"","+        if \"ranges\" in body:","+            _check_ranges(body[\"ranges\"], ecosystem)","+        if \"severity\" in body:","+            _check_int_range(body[\"severity\"], 0, 100)","+    elif route == \"withdrawal\":","         _check_object(body, (\"day\",))","         _check_day(body[\"day\"])","+    elif route == \"acceptances\":","+        _check_object(body, (\"deployment_id\", \"advisory_id\", \"until\", \"day\"))",
-      "+        _check_id(body[\"deployment_id\"])","+        _check_id(body[\"advisory_id\"])","+        _check_day(body[\"until\"])","+        _check_day(body[\"day\"])","+        if body[\"until\"] < body[\"day\"]:","+            validation_failed(\"until must be at least day\")","     elif route == \"scans\":",
+      "+        _check_id(body[\"deployment_id\"])","+        _check_id(body[\"advisory_id\"])","+        _check_day(body[\"until\"])","+        _check_day(body[\"day\"])","+        if body[\"until\"] < body[\"day\"]:","+            validation_failed(\"until must be at least day\")","     elif route == \"scans\":"
     ]],
     [318,354,[
       " ","-def _parse_exposures_query(query, accepted_day, as_of_min):","+def _validate_as_of_known(out, accepted_day, as_of_min, known_min):","+    if \"as_of\" in out:","+        as_of = _parse_day_param(out[\"as_of\"])","+        if as_of < as_of_min or as_of > accepted_day:","+            validation_failed(\"invalid as_of\")","+        out[\"as_of\"] = as_of","+    if \"known\" in out:","+        if \"as_of\" not in out:",
       "+            validation_failed(\"known requires as_of\")","+        known = _parse_day_param(out[\"known\"])","+        if known < out[\"as_of\"] or known > accepted_day or known < known_min:","+            validation_failed(\"invalid known\")","+        out[\"known\"] = known","+    else:","+        out[\"known\"] = None","+","+","+def _parse_exposures_query(query, accepted_day, as_of_min, known_min):",
-      "     from urllib.parse import parse_qs",
+      "     from urllib.parse import parse_qs"
     ]],
     [323,376,[
-      "     for key, values in parsed.items():","-        if key not in (\"deployment_id\", \"limit\", \"after\", \"ecosystem\", \"as_of\"):","+        if key not in (\"deployment_id\", \"limit\", \"after\", \"ecosystem\", \"as_of\",","+                       \"known\"):","             validation_failed(\"unknown query parameter\")",
+      "     for key, values in parsed.items():","-        if key not in (\"deployment_id\", \"limit\", \"after\", \"ecosystem\", \"as_of\"):","+        if key not in (\"deployment_id\", \"limit\", \"after\", \"ecosystem\", \"as_of\",","+                       \"known\"):","             validation_failed(\"unknown query parameter\")"
     ]],
     [345,399,[
-      "         out[\"after\"] = (parts[0], parts[1])","-    if \"as_of\" in out:","-        as_of = _parse_day_param(out[\"as_of\"])","-        if as_of < as_of_min or as_of > accepted_day:","-            validation_failed(\"invalid as_of\")","-        out[\"as_of\"] = as_of","+    _validate_as_of_known(out, accepted_day, as_of_min, known_min)","     if \"ecosystem\" in out:",
+      "         out[\"after\"] = (parts[0], parts[1])","-    if \"as_of\" in out:","-        as_of = _parse_day_param(out[\"as_of\"])","-        if as_of < as_of_min or as_of > accepted_day:","-            validation_failed(\"invalid as_of\")","-        out[\"as_of\"] = as_of","+    _validate_as_of_known(out, accepted_day, as_of_min, known_min)","     if \"ecosystem\" in out:"
     ]],
     [356,406,[
       " ","+def _parse_summary_query(query, accepted_day, as_of_min, known_min):","+    from urllib.parse import parse_qs","+    parsed = parse_qs(query, keep_blank_values=True)","+    out = {}","+    for key, values in parsed.items():","+        if key not in (\"as_of\", \"known\"):","+            validation_failed(\"unknown query parameter\")","+        if len(values) != 1:","+            validation_failed(\"repeated query parameter\")",
-      "+        out[key] = values[0]","+    _validate_as_of_known(out, accepted_day, as_of_min, known_min)","+    out[\"as_of\"] = out.get(\"as_of\")","+    return out","+","+"," def _parse_as_of_only_query(query, accepted_day, as_of_min):",
+      "+        out[key] = values[0]","+    _validate_as_of_known(out, accepted_day, as_of_min, known_min)","+    out[\"as_of\"] = out.get(\"as_of\")","+    return out","+","+"," def _parse_as_of_only_query(query, accepted_day, as_of_min):"
     ]],
     [396,461,[
-      "         \"as_of_history\": [],","+        \"known_min\": 0,","+        \"scan_floor\": 0,","+        \"seq_counter\": 0,","+        \"accepted_requests\": [],","+        \"acceptances\": [],","     }",
+      "         \"as_of_history\": [],","+        \"known_min\": 0,","+        \"scan_floor\": 0,","+        \"seq_counter\": 0,","+        \"accepted_requests\": [],","+        \"acceptances\": [],","     }"
     ]],
     [849,919,[
-      " ","-def validate_state_dict(sd):","+def validate_state3_state_dict(sd):","     \"\"\"Validate and normalize a stage-3 state document.\"\"\"",
+      " ","-def validate_state_dict(sd):","+def validate_state3_state_dict(sd):","     \"\"\"Validate and normalize a stage-3 state document.\"\"\""
     ]],
     [853,923,[
-      "         validation_failed(\"invalid state document\")","-    _check_object(sd, STATE_KEYS)","+    _check_object(sd, STATE3_KEYS)","     as_of_min = sd[\"as_of_min\"]",
+      "         validation_failed(\"invalid state document\")","-    _check_object(sd, STATE_KEYS)","+    _check_object(sd, STATE3_KEYS)","     as_of_min = sd[\"as_of_min\"]"
     ]],
     [959,1029,[
       " ","+def _validate_accepted_requests(value, seq_counter):","+    if type(value) is not list:","+        validation_failed(\"invalid accepted_requests\")","+    rows = []","+    last_seq = None","+    for item in value:","+        _check_object(item, (\"seq\", \"day\"))","+        if not _is_int(item[\"seq\"]) or item[\"seq\"] < 0:","+            validation_failed(\"invalid accepted request seq\")",
@@ -4348,7 +4422,7 @@ const traceHunks={
       "+    acceptance_rows = []","+    seen_accept = set()","+    for item in acceptances:","+        _check_object(item, (\"deployment_id\", \"advisory_id\", \"from\", \"until\",","+                             \"day\", \"seq\"))","+        if type(item[\"deployment_id\"]) is not str or item[\"deployment_id\"] not in dep_ids:","+            validation_failed(\"unknown deployment in acceptance\")","+        if type(item[\"advisory_id\"]) is not str or item[\"advisory_id\"] not in advisory_ids:","+            validation_failed(\"unknown advisory in acceptance\")","+        _check_day(item[\"from\"])",
       "+        _check_day(item[\"until\"])","+        _check_day(item[\"day\"])","+        if item[\"until\"] < item[\"from\"] or item[\"from\"] != item[\"day\"]:","+            validation_failed(\"invalid acceptance interval\")","+        if not _is_int(item[\"seq\"]) or item[\"seq\"] < 0 or item[\"seq\"] > seq_counter:","+            validation_failed(\"invalid acceptance seq\")","+        key = (item[\"deployment_id\"], item[\"advisory_id\"], item[\"seq\"])","+        if key in seen_accept:","+            validation_failed(\"duplicate acceptance\")","+        seen_accept.add(key)",
       "+        acceptance_rows.append({\"deployment_id\": item[\"deployment_id\"],","+                                \"advisory_id\": item[\"advisory_id\"],","+                                \"from\": item[\"from\"], \"until\": item[\"until\"],","+                                \"day\": item[\"day\"], \"seq\": item[\"seq\"]})","+    normalized[\"known_min\"] = known_min","+    normalized[\"scan_floor\"] = scan_floor","+    normalized[\"seq_counter\"] = seq_counter","+    normalized[\"accepted_requests\"] = requests","+    normalized[\"acceptances\"] = acceptance_rows","+    return normalized",
-      "+","+"," def _check_old_packages_list(value):",
+      "+","+"," def _check_old_packages_list(value):"
     ]],
     [1225,1476,[
       " ","+def convert_s3_to_s4(s3):","+    payload = copy.deepcopy(s3)","+    accepted = payload[\"accepted_day\"]","+    advisories = payload[\"advisories\"]","+    events = []","+    for index, advisory in enumerate(advisories):","+        events.append((advisory[\"published_day\"], 0, index, \"pub\",","+                       advisory[\"advisory_id\"]))","+        if advisory[\"exploited_day\"] is not None:",
@@ -4358,86 +4432,86 @@ const traceHunks={
       "+            \"amended_day\": None,","+            \"withdrawn_day\": None,","+            \"revisions\": [{\"seq\": pub_seq[aid], \"day\": advisory[\"published_day\"],","+                           \"ranges\": [{\"introduced\": r[\"introduced\"],","+                                       \"fixed\": r[\"fixed\"]}","+                                      for r in advisory[\"ranges\"]],","+                           \"severity\": advisory[\"severity\"]}],","+            \"withdrawal\": None,","+            \"exploits\": [],","+        }",
       "+        if aid in exploit_seq:","+            entry[\"exploits\"].append({\"seq\": exploit_seq[aid],","+                                      \"day\": advisory[\"exploited_day\"],","+                                      \"exploited_day\": advisory[\"exploited_day\"]})","+        new_advisories.append(entry)","+    new_scans = []","+    for index, scan in enumerate(payload[\"scans\"]):","+        item = dict(scan)","+        item[\"seq\"] = scan_seq[index]","+        new_scans.append(item)",
       "+    payload[\"advisories\"] = new_advisories","+    payload[\"scans\"] = new_scans","+    payload[\"known_min\"] = accepted","+    payload[\"scan_floor\"] = accepted","+    payload[\"seq_counter\"] = seq_counter","+    payload[\"accepted_requests\"] = []","+    payload[\"acceptances\"] = []","+    return payload","+","+",
-      " def validate_import_document(doc):",
+      " def validate_import_document(doc):"
     ]],
     [1243,1563,[
       "     fmt = doc.get(\"format\")","-    if fmt == \"exposure.stage3.export\":","+    if fmt == \"exposure.stage4.export\":","         return validate_state_dict(state)","+    if fmt == \"exposure.stage3.export\":","+        s3 = validate_state3_state_dict(state)","+        return validate_state_dict(convert_s3_to_s4(s3))","     if fmt == \"exposure.stage2.export\":","         s2 = validate_state2_state_dict(state)","-        return validate_state_dict(convert_s2_to_s3(s2))",
-      "+        s3 = validate_state3_state_dict(convert_s2_to_s3(s2))","+        return validate_state_dict(convert_s3_to_s4(s3))","     if fmt == \"exposure.stage1.export\":",
+      "+        s3 = validate_state3_state_dict(convert_s2_to_s3(s2))","+        return validate_state_dict(convert_s3_to_s4(s3))","     if fmt == \"exposure.stage1.export\":"
     ]],
     [1251,1575,[
-      "         s2 = validate_state2_state_dict(convert_s1_to_s2(s1))","-        return validate_state_dict(convert_s2_to_s3(s2))","+        s3 = validate_state3_state_dict(convert_s2_to_s3(s2))","+        return validate_state_dict(convert_s3_to_s4(s3))","     validation_failed(\"not an export document\")",
+      "         s2 = validate_state2_state_dict(convert_s1_to_s2(s1))","-        return validate_state_dict(convert_s2_to_s3(s2))","+        s3 = validate_state3_state_dict(convert_s2_to_s3(s2))","+        return validate_state_dict(convert_s3_to_s4(s3))","     validation_failed(\"not an export document\")"
     ]],
     [1296,1621,[
-      "         self.release_lookup = {}","+        self._req_cache = {}","         self.advisories = {}","+        self.advisory_revisions = {}","+        self.withdrawals = {}","+        self.exploit_events = {}","         self.ranges_parsed = {}",
+      "         self.release_lookup = {}","+        self._req_cache = {}","         self.advisories = {}","+        self.advisory_revisions = {}","+        self.withdrawals = {}","+        self.exploit_events = {}","         self.ranges_parsed = {}"
     ]],
     [1300,1629,[
-      "         self.scans = []","+        self.scans_by_dep = {}","         self.changes = []",
+      "         self.scans = []","+        self.scans_by_dep = {}","         self.changes = []"
     ]],
     [1304,1634,[
-      "         self.freezes = []","-        self.exposures_all = []","-        self.exposures_open = {}","-        self.open_by_dep = {}","+        self.acceptances = []","         self.plans = {}",
+      "         self.freezes = []","-        self.exposures_all = []","-        self.exposures_open = {}","-        self.open_by_dep = {}","+        self.acceptances = []","         self.plans = {}"
     ]],
     [1310,1638,[
-      "         self.idempotency = {}","-        self._sorted_cache = None","         self._order_cache = {}","-        self._req_cache = {}","+        self._rows_cache = {}","         self.as_of_min = 0",
+      "         self.idempotency = {}","-        self._sorted_cache = None","         self._order_cache = {}","-        self._req_cache = {}","+        self._rows_cache = {}","         self.as_of_min = 0"
     ]],
     [1316,1643,[
-      "         self.as_of_history = []","+        self.known_min = 0","+        self.scan_floor = 0","+        self.seq_counter = 0","+        self.accepted_requests = []"," ",
+      "         self.as_of_history = []","+        self.known_min = 0","+        self.scan_floor = 0","+        self.seq_counter = 0","+        self.accepted_requests = []"," "
     ]],
     [1326,1657,[
-      "     def _release_requires(self, ecosystem, package, version_text):","-        \"\"\"List of (required_package_name, (introduced_order|None, fixed_order|None)).\"\"\"","         order_value = self._order(ecosystem, version_text)",
+      "     def _release_requires(self, ecosystem, package, version_text):","-        \"\"\"List of (required_package_name, (introduced_order|None, fixed_order|None)).\"\"\"","         order_value = self._order(ecosystem, version_text)"
     ]],
     [1426,1756,[
       "         for row in sd[\"advisories\"]:","-            record = {","-                \"advisory_id\": row[\"advisory_id\"],","-                \"ecosystem\": row[\"ecosystem\"],","+            aid = row[\"advisory_id\"]","+            ecosystem = row[\"ecosystem\"]","+            revisions = []","+            for revision in row[\"revisions\"]:","+                ranges = [{\"introduced\": r[\"introduced\"], \"fixed\": r[\"fixed\"]}","+                          for r in revision[\"ranges\"]]",
       "+                revisions.append({","+                    \"seq\": revision[\"seq\"], \"day\": revision[\"day\"],","+                    \"ranges\": ranges, \"severity\": revision[\"severity\"],","+                    \"parsed\": parse_ranges(ranges, ecosystem),","+                })","+            withdrawal = None","+            if row[\"withdrawal\"] is not None:","+                withdrawal = {\"seq\": row[\"withdrawal\"][\"seq\"],","+                              \"day\": row[\"withdrawal\"][\"day\"]}","+            exploits = [{\"seq\": e[\"seq\"], \"day\": e[\"day\"],",
-      "+                         \"exploited_day\": e[\"exploited_day\"]}","+                        for e in row[\"exploits\"]]","+            meta = {","+                \"advisory_id\": aid,","+                \"ecosystem\": ecosystem,","                 \"package\": row[\"package\"],",
+      "+                         \"exploited_day\": e[\"exploited_day\"]}","+                        for e in row[\"exploits\"]]","+            meta = {","+                \"advisory_id\": aid,","+                \"ecosystem\": ecosystem,","                 \"package\": row[\"package\"],"
     ]],
     [1436,1784,[
       "                 \"exploited_day\": row[\"exploited_day\"],","+                \"amended_day\": row[\"amended_day\"],","+                \"withdrawn_day\": row[\"withdrawn_day\"],","             }","-            self.advisories[record[\"advisory_id\"]] = record","-            self.ranges_parsed[record[\"advisory_id\"]] = parse_ranges(","-                record[\"ranges\"], record[\"ecosystem\"])","-            key = (record[\"ecosystem\"], record[\"package\"])","-            self.advisories_by_pkg.setdefault(key, []).append(record[\"advisory_id\"])","-        self.scans = [{\"deployment_id\": row[\"deployment_id\"], \"day\": row[\"day\"],",
       "-                       \"packages\": [dict(p) for p in row[\"packages\"]]}","-                      for row in sd[\"scans\"]]","+            self.advisories[aid] = meta","+            self.advisory_revisions[aid] = revisions","+            self.withdrawals[aid] = withdrawal","+            self.exploit_events[aid] = exploits","+            self.ranges_parsed[aid] = parse_ranges(meta[\"ranges\"], ecosystem)","+            key = (ecosystem, meta[\"package\"])","+            self.advisories_by_pkg.setdefault(key, []).append(aid)","+        self.scans = []",
-      "+        for row in sd[\"scans\"]:","+            record = {\"deployment_id\": row[\"deployment_id\"], \"day\": row[\"day\"],","+                      \"seq\": row[\"seq\"],","+                      \"packages\": [dict(p) for p in row[\"packages\"]]}","+            self.scans.append(record)","+            self.scans_by_dep.setdefault(record[\"deployment_id\"], []).append(record)","         self.changes = []",
+      "+        for row in sd[\"scans\"]:","+            record = {\"deployment_id\": row[\"deployment_id\"], \"day\": row[\"day\"],","+                      \"seq\": row[\"seq\"],","+                      \"packages\": [dict(p) for p in row[\"packages\"]]}","+            self.scans.append(record)","+            self.scans_by_dep.setdefault(record[\"deployment_id\"], []).append(record)","         self.changes = []"
     ]],
     [1456,1812,[
       "         self.freezes = [dict(row) for row in sd[\"freezes\"]]","-        for row in sd[\"exposures\"]:","-            record = dict(row)","-            record[\"via\"] = list(row.get(\"via\", []))","-            record[\"history\"] = [{\"day\": event[\"day\"],","-                                  \"version\": event[\"version\"],","-                                  \"via\": list(event[\"via\"])}","-                                 for event in row.get(\"history\", [])]","-            self.exposures_all.append(record)","-            if record[\"closed_day\"] is None:",
       "-                key = (record[\"deployment_id\"], record[\"advisory_id\"])","-                self.exposures_open[key] = record","-                self.open_by_dep.setdefault(record[\"deployment_id\"], set()).add(","-                    record[\"advisory_id\"])","-        self.as_of_min = sd.get(\"as_of_min\", 0)","+        self.acceptances = [dict(row) for row in sd[\"acceptances\"]]","+        self.as_of_min = sd[\"as_of_min\"]","         self.as_of_base = {dep_id: {\"criticality\": row[\"criticality\"],","                                     \"windows\": list(row[\"windows\"])}","-                           for dep_id, row in sd.get(\"as_of_base\", {}).items()}",
-      "+                           for dep_id, row in sd[\"as_of_base\"].items()}","         self.as_of_history = []","-        for row in sd.get(\"as_of_history\", []):","+        for row in sd[\"as_of_history\"]:","             item = {\"deployment_id\": row[\"deployment_id\"], \"day\": row[\"day\"]}",
+      "+                           for dep_id, row in sd[\"as_of_base\"].items()}","         self.as_of_history = []","-        for row in sd.get(\"as_of_history\", []):","+        for row in sd[\"as_of_history\"]:","             item = {\"deployment_id\": row[\"deployment_id\"], \"day\": row[\"day\"]}"
     ]],
     [1481,1825,[
-      "             self.as_of_history.append(item)","+        self.known_min = sd[\"known_min\"]","+        self.scan_floor = sd[\"scan_floor\"]","+        self.seq_counter = sd[\"seq_counter\"]","+        self.accepted_requests = [dict(row) for row in sd[\"accepted_requests\"]]","         for row in sd[\"plans\"]:",
+      "             self.as_of_history.append(item)","+        self.known_min = sd[\"known_min\"]","+        self.scan_floor = sd[\"scan_floor\"]","+        self.seq_counter = sd[\"seq_counter\"]","+        self.accepted_requests = [dict(row) for row in sd[\"accepted_requests\"]]","         for row in sd[\"plans\"]:"
     ]],
     [1493,1841,[
       "             }","-        self._sorted_cache = None","+        self._rows_cache = {}","+","+    def _replay_episodes_for_export(self):","+        as_of = self.accepted_day","+        context = self._build_replay_context(as_of, None)","+        rows = []","+        for dep_id in sorted(self.deployments):","+            for rec in self._replay_deployment(dep_id, as_of, None, context):",
       "+                changes = rec[\"changes\"]","+                if not changes:","+                    continue","+                last = changes[-1]","+                advisory = self.advisories[rec[\"advisory_id\"]]","+                severity = context[\"severity\"].get(rec[\"advisory_id\"],","+                                                   advisory[\"severity\"])","+                opened = rec[\"opened_day\"]","+                rows.append({","+                    \"deployment_id\": rec[\"deployment_id\"],",
       "+                    \"advisory_id\": rec[\"advisory_id\"],","+                    \"ecosystem\": rec[\"ecosystem\"],","+                    \"package\": rec[\"package\"],","+                    \"version\": last[\"version\"],","+                    \"via\": list(last[\"via\"]),","+                    \"opened_day\": opened,","+                    \"fix_by\": opened + self._delta(severity),","+                    \"closed_day\": rec[\"closed\"],","+                    \"history\": [{\"day\": c[\"day\"], \"version\": c[\"version\"],","+                                 \"via\": list(c[\"via\"])} for c in changes],",
-      "+                })","+        rows.sort(key=lambda e: (e[\"deployment_id\"], e[\"advisory_id\"],","+                                 e[\"opened_day\"],","+                                 -1 if e[\"closed_day\"] is None else e[\"closed_day\"]))","+        return rows"," ",
+      "+                })","+        rows.sort(key=lambda e: (e[\"deployment_id\"], e[\"advisory_id\"],","+                                 e[\"opened_day\"],","+                                 -1 if e[\"closed_day\"] is None else e[\"closed_day\"]))","+        return rows"," "
     ]],
     [1523,1903,[
       "                              \"requires\": _requires_copy(entry[\"requires\"])})","-        advisories = [_advisory_view(self.advisories[aid])","-                      for aid in sorted(self.advisories)]","-        exposures = []","-        for row in sorted(self.exposures_all,","-                          key=lambda e: (e[\"deployment_id\"], e[\"advisory_id\"],","-                                         e[\"opened_day\"],","-                                         -1 if e[\"closed_day\"] is None","-                                         else e[\"closed_day\"])):","-            exposures.append({",
       "-                \"deployment_id\": row[\"deployment_id\"],","-                \"advisory_id\": row[\"advisory_id\"],","-                \"ecosystem\": row[\"ecosystem\"],","-                \"package\": row[\"package\"],","-                \"version\": row[\"version\"],","-                \"via\": list(row.get(\"via\", [])),","-                \"opened_day\": row[\"opened_day\"],","-                \"fix_by\": row[\"fix_by\"],","-                \"closed_day\": row[\"closed_day\"],","-                \"history\": [{\"day\": event[\"day\"], \"version\": event[\"version\"],",
       "-                             \"via\": list(event[\"via\"])}","-                            for event in row.get(\"history\", [])],","+        advisories = []","+        for aid in sorted(self.advisories):","+            meta = self.advisories[aid]","+            advisories.append({","+                \"advisory_id\": aid,","+                \"ecosystem\": meta[\"ecosystem\"],","+                \"package\": meta[\"package\"],","+                \"ranges\": [{\"introduced\": r[\"introduced\"], \"fixed\": r[\"fixed\"]}",
       "+                           for r in meta[\"ranges\"]],","+                \"severity\": meta[\"severity\"],","+                \"likelihood\": meta[\"likelihood\"],","+                \"published_day\": meta[\"published_day\"],","+                \"exploited_day\": meta[\"exploited_day\"],","+                \"amended_day\": meta[\"amended_day\"],","+                \"withdrawn_day\": meta[\"withdrawn_day\"],","+                \"revisions\": [{\"seq\": rev[\"seq\"], \"day\": rev[\"day\"],","+                               \"ranges\": [{\"introduced\": r[\"introduced\"],","+                                           \"fixed\": r[\"fixed\"]}",
-      "+                                          for r in rev[\"ranges\"]],","+                               \"severity\": rev[\"severity\"]}","+                              for rev in self.advisory_revisions[aid]],","+                \"withdrawal\": (None if self.withdrawals[aid] is None","+                               else dict(self.withdrawals[aid])),","+                \"exploits\": [dict(e) for e in self.exploit_events[aid]],","             })",
+      "+                                          for r in rev[\"ranges\"]],","+                               \"severity\": rev[\"severity\"]}","+                              for rev in self.advisory_revisions[aid]],","+                \"withdrawal\": (None if self.withdrawals[aid] is None","+                               else dict(self.withdrawals[aid])),","+                \"exploits\": [dict(e) for e in self.exploit_events[aid]],","             })"
     ]],
     [1569,1952,[
-      "             \"freezes\": copy.deepcopy(self.freezes),","-            \"exposures\": exposures,","+            \"exposures\": self._replay_episodes_for_export(),","             \"plans\": plans,",
+      "             \"freezes\": copy.deepcopy(self.freezes),","-            \"exposures\": exposures,","+            \"exposures\": self._replay_episodes_for_export(),","             \"plans\": plans,"
     ]],
     [1577,1960,[
-      "             \"as_of_history\": copy.deepcopy(self.as_of_history),","+            \"known_min\": self.known_min,","+            \"scan_floor\": self.scan_floor,","+            \"seq_counter\": self.seq_counter,","+            \"accepted_requests\": copy.deepcopy(self.accepted_requests),","+            \"acceptances\": copy.deepcopy(self.acceptances),","         }",
+      "             \"as_of_history\": copy.deepcopy(self.as_of_history),","+            \"known_min\": self.known_min,","+            \"scan_floor\": self.scan_floor,","+            \"seq_counter\": self.seq_counter,","+            \"accepted_requests\": copy.deepcopy(self.accepted_requests),","+            \"acceptances\": copy.deepcopy(self.acceptances),","         }"
     ]],
     [1582,1970,[
-      "         checksum = hashlib.sha256(canonical_json(state).encode(\"utf-8\")).hexdigest()","-        return {\"format\": \"exposure.stage3.export\", \"version\": 1,","+        return {\"format\": \"exposure.stage4.export\", \"version\": 1,","                 \"state\": state, \"checksum\": checksum}",
+      "         checksum = hashlib.sha256(canonical_json(state).encode(\"utf-8\")).hexdigest()","-        return {\"format\": \"exposure.stage3.export\", \"version\": 1,","+        return {\"format\": \"exposure.stage4.export\", \"version\": 1,","                 \"state\": state, \"checksum\": checksum}"
     ]],
     [1609,1997,[
-      "         kind = op[\"kind\"]","+        day = op[\"day\"]","+        seq = op.get(\"seq\")","         if kind == \"release\":",
+      "         kind = op[\"kind\"]","+        day = op[\"day\"]","+        seq = op.get(\"seq\")","         if kind == \"release\":"
     ]],
     [1612,2002,[
       "         elif kind == \"advisory\":","-            self._add_advisory(copy.deepcopy(op[\"advisory\"]))","+            self._add_advisory(copy.deepcopy(op[\"advisory\"]), seq)","+        elif kind == \"amend\":","+            self._apply_amendment(op[\"advisory_id\"], day,","+                                  copy.deepcopy(op[\"ranges\"]), op[\"severity\"], seq)","+        elif kind == \"withdraw\":","+            self._apply_withdrawal(op[\"advisory_id\"], day, seq)","         elif kind == \"exploited\":","-            self.advisories[op[\"advisory_id\"]][\"exploited_day\"] = op[\"day\"]",
-      "+            self._apply_exploit(op[\"advisory_id\"], day, op[\"exploited_day\"], seq)","         elif kind == \"scan\":","-            self._do_scan(op[\"deployment_id\"], op[\"day\"], op[\"packages\"])","+            self._do_scan(op[\"deployment_id\"], day, op[\"packages\"], seq)","         elif kind == \"change\":",
+      "+            self._apply_exploit(op[\"advisory_id\"], day, op[\"exploited_day\"], seq)","         elif kind == \"scan\":","-            self._do_scan(op[\"deployment_id\"], op[\"day\"], op[\"packages\"])","+            self._do_scan(op[\"deployment_id\"], day, op[\"packages\"], seq)","         elif kind == \"change\":"
     ]],
     [1627,2022,[
       "             self.freezes.append(copy.deepcopy(op[\"freeze\"]))","-        if op[\"day\"] > self.accepted_day:","-            self.accepted_day = op[\"day\"]","+        elif kind == \"acceptance\":","+            self._add_acceptance(copy.deepcopy(op[\"acceptance\"]))","+        if seq is not None:","+            if seq > self.seq_counter:","+                self.seq_counter = seq","+            self.accepted_requests.append({\"seq\": seq, \"day\": day})","+        if day > self.accepted_day:",
-      "+            self.accepted_day = day","+        self._rows_cache.clear()"," ",
+      "+            self.accepted_day = day","+        self._rows_cache.clear()"," "
     ]],
     [1653,2055,[
-      "         self._req_cache = {}","+        self._rows_cache.clear()"," ",
+      "         self._req_cache = {}","+        self._rows_cache.clear()"," "
     ]],
     [1661,2064,[
       "                            \"version\": entry[\"version\"], \"day\": yank[\"day\"]})","-","-    def _open_exposure(self, dep_id, adv_id, ecosystem, package, version, day,","-                       severity, via=None):","-        via_list = list(via) if via is not None else []","-        record = {","-            \"deployment_id\": dep_id,","-            \"advisory_id\": adv_id,","+        self._rows_cache.clear()","+",
@@ -4456,13 +4530,13 @@ const traceHunks={
       "-                    exposed[adv_id] = (key[0], key[1], version_text)","-        current = self.open_by_dep.get(dep_id)","-        if current:","-            for adv_id in list(current):","-                if adv_id not in exposed:","-                    record = self.exposures_open.pop((dep_id, adv_id))","-                    record[\"closed_day\"] = day","-                    current.discard(adv_id)","-                    self._sorted_cache = None","-            if not current:",
       "-                self.open_by_dep.pop(dep_id, None)","-        for adv_id, (ecosystem, package, version_text) in exposed.items():","-            key = (dep_id, adv_id)","-            key_pair = (ecosystem, package)","-            new_via = via_map.get(key_pair, [])","-            record = self.exposures_open.get(key)","-            if record is not None:","-                changed = record[\"version\"] != version_text or record[\"via\"] != new_via","-                record[\"version\"] = version_text","-                record[\"via\"] = list(new_via)",
       "-                if changed:","-                    record[\"history\"].append({\"day\": day, \"version\": version_text,","-                                              \"via\": list(new_via)})","-            else:","-                self._open_exposure(dep_id, adv_id, ecosystem, package,","-                                    version_text, day,","-                                    self.advisories[adv_id][\"severity\"],","-                                    via=new_via)","+        dep[\"packages\"] = {(p[\"ecosystem\"], p[\"package\"]): p[\"version\"]","+                           for p in latest[\"packages\"]}",
-      "+        dep[\"last_scan_day\"] = max(s[\"day\"] for s in scans)","+        self._rows_cache.clear()"," ",
+      "+        dep[\"last_scan_day\"] = max(s[\"day\"] for s in scans)","+        self._rows_cache.clear()"," "
     ]],
     [1766,2153,[
-      "         self.as_of_history.append(copy.deepcopy(stored))","+        self._rows_cache.clear()"," ",
+      "         self.as_of_history.append(copy.deepcopy(stored))","+        self._rows_cache.clear()"," "
     ]],
     [1797,2185,[
-      " ","+    def _add_acceptance(self, record):","+        self.acceptances.append({\"deployment_id\": record[\"deployment_id\"],","+                                 \"advisory_id\": record[\"advisory_id\"],","+                                 \"from\": record[\"from\"], \"until\": record[\"until\"],","+                                 \"day\": record[\"day\"], \"seq\": record[\"seq\"]})","+        self._rows_cache.clear()","+","     def frozen_set(self, day):",
+      " ","+    def _add_acceptance(self, record):","+        self.acceptances.append({\"deployment_id\": record[\"deployment_id\"],","+                                 \"advisory_id\": record[\"advisory_id\"],","+                                 \"from\": record[\"from\"], \"until\": record[\"until\"],","+                                 \"day\": record[\"day\"], \"seq\": record[\"seq\"]})","+        self._rows_cache.clear()","+","     def frozen_set(self, day):"
     ]],
     [1804,2199,[
       " ","+    # -- exposure replay and history reads --","+","+    def _build_replay_context(self, as_of, cutoff):","+        context = {\"adv_events\": {}, \"severity\": {}, \"exploited_day\": {},","+                   \"accepted_until\": {}}","+        for aid, meta in self.advisories.items():","+            events = []","+            severity = None","+            for rev in self.advisory_revisions[aid]:",
@@ -4486,38 +4560,38 @@ const traceHunks={
       "+        withdrawal = self.withdrawals[adv_id]","+        if withdrawal is not None and withdrawal[\"day\"] <= as_of:","+            moments.append((withdrawal[\"day\"], withdrawal[\"seq\"], 1, None, None))","+        moments.sort(key=lambda m: (m[0], m[1]))","+        running = None","+        adv_state = None","+        held = False","+        for day, _seq, kind, payload, _other in moments:","+            if kind == 0:","+                running = payload",
       "+                version_text = running.get(key)","+                ok = (running is not None and version_text is not None","+                      and adv_state is not None","+                      and in_ranges(self._order(key[0], version_text), adv_state[0]))","+                if not ok:","+                    held = False","+                else:","+                    held = True","+            else:","+                adv_state = payload",
       "+                if running is None:","+                    continue","+                version_text = running.get(key)","+                ok = (version_text is not None and adv_state is not None","+                      and in_ranges(self._order(key[0], version_text), adv_state[0]))","+                if not ok:","+                    held = False","+                else:","+                    held = True","+        return held",
-      "+","+    def _cutoff_for_known(self, known):","+        for request in self.accepted_requests:","+            if request[\"day\"] > known:","+                return request[\"seq\"]","+        return None","+","     # -- views --",
+      "+","+    def _cutoff_for_known(self, known):","+        for request in self.accepted_requests:","+            if request[\"day\"] > known:","+                return request[\"seq\"]","+        return None","+","     # -- views --"
     ]],
     [1820,2431,[
       " ","-    def _sorted_open_keys(self):","-        if self._sorted_cache is None:","-            self._sorted_cache = sorted(self.exposures_open.keys())","-        return self._sorted_cache","+    def _deployment_view_as_of(self, dep_id, as_of):","+        dep = self.deployments[dep_id]","+        criticality, windows = self._deployment_state_at(dep_id, as_of)","+        scans = [s for s in self.scans_by_dep.get(dep_id, ()) if s[\"day\"] <= as_of]","+        packages = []",
       "+        last_scan_day = None","+        if scans:","+            latest = max(scans, key=lambda s: (s[\"day\"], s[\"seq\"]))","+            last_scan_day = latest[\"day\"]","+            packages = sorted(","+                [{\"ecosystem\": item[\"ecosystem\"], \"package\": item[\"package\"],","+                  \"version\": item[\"version\"]} for item in latest[\"packages\"]],","+                key=lambda item: (item[\"ecosystem\"], item[\"package\"]))","+        return {","+            \"deployment_id\": dep[\"deployment_id\"],",
       "+            \"team_id\": dep[\"team_id\"],","+            \"criticality\": criticality,","+            \"windows\": list(windows),","+            \"packages\": packages,","+            \"last_scan_day\": last_scan_day,","+        }","+","+    @staticmethod","+    def _public_row(row):","+        return {",
       "+            \"deployment_id\": row[\"deployment_id\"],","+            \"advisory_id\": row[\"advisory_id\"],","+            \"ecosystem\": row[\"ecosystem\"],","+            \"package\": row[\"package\"],","+            \"version\": row[\"version\"],","+            \"via\": list(row[\"via\"]),","+            \"opened_day\": row[\"opened_day\"],","+            \"fix_by\": row[\"fix_by\"],","+            \"exploited\": row[\"exploited\"],","+            \"overdue\": row[\"overdue\"],",
-      "+            \"accepted_until\": row[\"accepted_until\"],","+        }"," ",
+      "+            \"accepted_until\": row[\"accepted_until\"],","+        }"," "
     ]],
     [1852,2496,[
-      " ","-    def _op(self, route, params, body, query, caller):","+    def _op(self, route, params, body, query, caller, seq):","         if route == \"releases\":",
+      " ","-    def _op(self, route, params, body, query, caller):","+    def _op(self, route, params, body, query, caller, seq):","         if route == \"releases\":"
     ]],
     [1887,2531,[
       "                 \"published_day\": day,","-                \"exploited_day\": None,","             }","-            self._add_advisory(advisory)","-            return 201, {\"advisory\": _advisory_view(advisory)}, \\","-                {\"kind\": \"advisory\", \"day\": day, \"advisory\": copy.deepcopy(advisory)}","+            self._add_advisory(advisory, seq)","+            return 201, {\"advisory\": _advisory_view(self.advisories[adv_id])}, \\","+                {\"kind\": \"advisory\", \"day\": day,","+                 \"advisory\": copy.deepcopy(advisory)}",
       "+","+        if route == \"amendments\":","+            adv_id = params[\"advisory_id\"]","+            advisory = self.advisories[adv_id]","+            day = body[\"day\"]","+            if advisory[\"withdrawn_day\"] is not None:","+                raise ApiError(409, \"withdrawn\", \"advisory is withdrawn\")","+            new_ranges = ([{\"introduced\": r[\"introduced\"], \"fixed\": r[\"fixed\"]}","+                           for r in body[\"ranges\"]] if \"ranges\" in body","+                          else [{\"introduced\": r[\"introduced\"], \"fixed\": r[\"fixed\"]}",
       "+                                for r in advisory[\"ranges\"]])","+            new_severity = body[\"severity\"] if \"severity\" in body else advisory[\"severity\"]","+            self._apply_amendment(adv_id, day, new_ranges, new_severity, seq)","+            return 200, {\"advisory\": _advisory_view(advisory)}, \\","+                {\"kind\": \"amend\", \"day\": day, \"advisory_id\": adv_id,","+                 \"ranges\": copy.deepcopy(new_ranges), \"severity\": new_severity}","+","+        if route == \"withdrawal\":","+            adv_id = params[\"advisory_id\"]","+            advisory = self.advisories[adv_id]",
-      "+            day = body[\"day\"]","+            if advisory[\"withdrawn_day\"] is not None:","+                raise ApiError(409, \"withdrawn\", \"advisory is withdrawn\")","+            self._apply_withdrawal(adv_id, day, seq)","+            return 200, {\"advisory\": _advisory_view(advisory)}, \\","+                {\"kind\": \"withdraw\", \"day\": day, \"advisory_id\": adv_id}"," ",
+      "+            day = body[\"day\"]","+            if advisory[\"withdrawn_day\"] is not None:","+                raise ApiError(409, \"withdrawn\", \"advisory is withdrawn\")","+            self._apply_withdrawal(adv_id, day, seq)","+            return 200, {\"advisory\": _advisory_view(advisory)}, \\","+                {\"kind\": \"withdraw\", \"day\": day, \"advisory_id\": adv_id}"," "
     ]],
     [1897,2567,[
       "             day = body[\"day\"]","+            if advisory[\"withdrawn_day\"] is not None:","+                raise ApiError(409, \"withdrawn\", \"advisory is withdrawn\")","             if advisory[\"exploited_day\"] is not None:","                 raise ApiError(409, \"already_exploited\", \"advisory already exploited\")","-            advisory[\"exploited_day\"] = day","+            value = body[\"since\"] if \"since\" in body else day","+            if \"since\" in body and value < advisory[\"published_day\"]:","+                raise ApiError(409, \"before_publication\",","+                               \"since is before publication\")",
-      "+            self._apply_exploit(adv_id, day, value, seq)","             return 200, {\"advisory\": _advisory_view(advisory)}, \\","-                {\"kind\": \"exploited\", \"day\": day, \"advisory_id\": adv_id}","+                {\"kind\": \"exploited\", \"day\": day, \"advisory_id\": adv_id,","+                 \"exploited_day\": value}"," ",
+      "+            self._apply_exploit(adv_id, day, value, seq)","             return 200, {\"advisory\": _advisory_view(advisory)}, \\","-                {\"kind\": \"exploited\", \"day\": day, \"advisory_id\": adv_id}","+                {\"kind\": \"exploited\", \"day\": day, \"advisory_id\": adv_id,","+                 \"exploited_day\": value}"," "
     ]],
     [1912,2589,[
-      "                     raise ApiError(409, \"unknown_release\", \"package version not released\")","-            self._do_scan(dep_id, day, packages)","+            self._do_scan(dep_id, day, packages, seq)","             return 200, {\"deployment\": self._deployment_view(dep_id)}, \\",
+      "                     raise ApiError(409, \"unknown_release\", \"package version not released\")","-            self._do_scan(dep_id, day, packages)","+            self._do_scan(dep_id, day, packages, seq)","             return 200, {\"deployment\": self._deployment_view(dep_id)}, \\"
     ]],
     [1990,2667,[
-      "             self.freezes.append(copy.deepcopy(freeze_record))","+            self._rows_cache.clear()","             return 201, {\"freeze\": dict(freeze_record)}, \\",
+      "             self.freezes.append(copy.deepcopy(freeze_record))","+            self._rows_cache.clear()","             return 201, {\"freeze\": dict(freeze_record)}, \\"
     ]],
     [1993,2671,[
       " ","+        if route == \"acceptances\":","+            dep_id = body[\"deployment_id\"]","+            adv_id = body[\"advisory_id\"]","+            day = body[\"day\"]","+            dep = self.deployments.get(dep_id)","+            if dep is None:","+                raise ApiError(404, \"not_found\", \"unknown deployment\")","+            if caller[0] == \"team\" and dep[\"team_id\"] != caller[1]:","+                raise ApiError(404, \"not_found\", \"unknown deployment\")",
       "+            if not self._open_exposure_exists(dep_id, adv_id):","+                raise ApiError(409, \"not_exposed\", \"deployment has no open exposure\")","+            record = {\"deployment_id\": dep_id, \"advisory_id\": adv_id,","+                      \"from\": day, \"until\": body[\"until\"], \"day\": day, \"seq\": seq}","+            self._add_acceptance(record)","+            return 201, {\"acceptance\": {\"deployment_id\": dep_id,","+                                        \"advisory_id\": adv_id,","+                                        \"from\": day, \"until\": body[\"until\"]}}, \\","+                {\"kind\": \"acceptance\", \"day\": day,","+                 \"acceptance\": copy.deepcopy(record)}",
-      "+","         if route == \"get_deployment\":",
+      "+","         if route == \"get_deployment\":"
     ]],
     [2011,2709,[
       " ","-    def _exposure_view(self, exp, day):","-        advisory = self.advisories[exp[\"advisory_id\"]]","-        exploited_day = advisory[\"exploited_day\"]","-        return {","-            \"deployment_id\": exp[\"deployment_id\"],","-            \"advisory_id\": exp[\"advisory_id\"],","-            \"ecosystem\": exp[\"ecosystem\"],","-            \"package\": exp[\"package\"],","-            \"version\": exp[\"version\"],",
@@ -4527,7 +4601,7 @@ const traceHunks={
       "-","-    def _open_records_at(self, as_of):","-        rows = []","-        for exp in self.exposures_all:","-            if exp[\"opened_day\"] <= as_of and (exp[\"closed_day\"] is None","-                                               or exp[\"closed_day\"] > as_of):","-                rows.append(exp)","-        return rows","-","-    def _deployment_view_as_of(self, dep_id, as_of):",
       "-        dep = self.deployments[dep_id]","-        criticality, windows = self._deployment_state_at(dep_id, as_of)","-        last_scan = None","-        for scan in self.scans:","-            if scan[\"deployment_id\"] == dep_id and scan[\"day\"] <= as_of:","-                last_scan = scan","-        packages = []","-        last_scan_day = None","-        if last_scan is not None:","-            last_scan_day = last_scan[\"day\"]",
       "-            packages = sorted(","-                [{\"ecosystem\": item[\"ecosystem\"], \"package\": item[\"package\"],","-                  \"version\": item[\"version\"]} for item in last_scan[\"packages\"]],","-                key=lambda item: (item[\"ecosystem\"], item[\"package\"]))","-        return {","-            \"deployment_id\": dep[\"deployment_id\"],","-            \"team_id\": dep[\"team_id\"],","-            \"criticality\": criticality,","-            \"windows\": list(windows),","-            \"packages\": packages,",
-      "-            \"last_scan_day\": last_scan_day,","-        }","-","     def _op_exposures(self, query, caller):",
+      "-            \"last_scan_day\": last_scan_day,","-        }","-","     def _op_exposures(self, query, caller):"
     ]],
     [2095,2721,[
       "         as_of = query.get(\"as_of\")","+        known = query.get(\"known\")","         if as_of is None:","-            effective_day = self.accepted_day","-            records = {}","-            for key in self._sorted_open_keys():","-                exp = self.exposures_open[key]","-                if dep_filter is not None and exp[\"deployment_id\"] != dep_filter:","-                    continue","-                if caller[0] == \"team\" and \\",
@@ -4536,34 +4610,34 @@ const traceHunks={
       "+            cutoff = None","+        else:","+            read_day = as_of","+            cutoff = None if known is None else self._cutoff_for_known(known)","+        rows = self.rows_at(read_day, cutoff)","+        filtered = []","+        for row in rows:","+            if dep_filter is not None and row[\"deployment_id\"] != dep_filter:","                 continue","-            if eco_filter is not None and exp[\"ecosystem\"] != eco_filter:",
       "+            if caller[0] == \"team\":","+                if self.deployments[row[\"deployment_id\"]][\"team_id\"] != caller[1]:","+                    continue","+            if eco_filter is not None and row[\"ecosystem\"] != eco_filter:","                 continue","-            records[(exp[\"deployment_id\"], exp[\"advisory_id\"])] = exp","-        keys = sorted(records)","+            filtered.append(row)","         if after is not None:","+            keys = [(r[\"deployment_id\"], r[\"advisory_id\"]) for r in filtered]",
       "             index = bisect.bisect_right(keys, after)","-            keys = keys[index:]","-        page = keys[:limit]","-        has_more = len(keys) > limit","-        rows = [self._exposure_view_as_of(records[key], as_of) for key in page]","-        return 200, {\"exposures\": rows, \"has_more\": has_more}, None","+            filtered = filtered[index:]","+        page = filtered[:limit]","+        has_more = len(filtered) > limit","+        return 200, {\"exposures\": [self._public_row(r) for r in page],",
-      "+                     \"has_more\": has_more}, None"," ",
+      "+                     \"has_more\": has_more}, None"," "
     ]],
     [2137,2750,[
       "         as_of = query.get(\"as_of\") if query else None","+        known = query.get(\"known\") if query else None","         if as_of is None:","             day = self.accepted_day","-            exposures = list(self.exposures_open.values())","+            cutoff = None","         else:","             day = as_of","-            exposures = self._open_records_at(as_of)","-        open_count = len(exposures)",
-      "+            cutoff = None if known is None else self._cutoff_for_known(known)","+        rows = self.rows_at(day, cutoff)","         overdue = 0",
+      "+            cutoff = None if known is None else self._cutoff_for_known(known)","+        rows = self.rows_at(day, cutoff)","         overdue = 0"
     ]],
     [2147,2761,[
       "         risk = 0","-        for exp in exposures:","-            advisory = self.advisories[exp[\"advisory_id\"]]","-            exploited_day = advisory[\"exploited_day\"]","-            exploited = exploited_day is not None and exploited_day <= day","-            is_overdue = day > exp[\"fix_by\"]","+        for row in rows:","+            exploited = row[\"exploited\"]","             if exploited:","                 exploited_open += 1",
       "-            if is_overdue:","+            if row[\"overdue\"]:","                 overdue += 1","-            if as_of is None:","-                criticality = self.deployments[exp[\"deployment_id\"]][\"criticality\"]","-            else:","-                criticality = self._deployment_state_at(exp[\"deployment_id\"], day)[0]","-            risk += (criticality * advisory[\"severity\"]","-                     * (10 if exploited else 1) * (5 if is_overdue else 1))","-        return 200, {\"day\": day, \"open_exposures\": open_count, \"overdue\": overdue,",
-      "+            if row[\"accepted_until\"] is None:","+                criticality = self._deployment_state_at(row[\"deployment_id\"], day)[0]","+                risk += (criticality * row[\"severity\"]","+                         * (10 if exploited else 1)","+                         * (5 if day > row[\"fix_by\"] else 1))","+        return 200, {\"day\": day, \"open_exposures\": len(rows), \"overdue\": overdue,","                      \"exploited_open\": exploited_open, \"risk\": risk}, None",
+      "+            if row[\"accepted_until\"] is None:","+                criticality = self._deployment_state_at(row[\"deployment_id\"], day)[0]","+                risk += (criticality * row[\"severity\"]","+                         * (10 if exploited else 1)","+                         * (5 if day > row[\"fix_by\"] else 1))","+        return 200, {\"day\": day, \"open_exposures\": len(rows), \"overdue\": overdue,","                      \"exploited_open\": exploited_open, \"risk\": risk}, None"
     ]],
     [2207,2817,[
-      "                     raise ApiError(404, \"not_found\", \"unknown deployment\")","+            advisory_for_body = None","             if \"advisory_id\" in params:","-                if params[\"advisory_id\"] not in self.advisories:","+                advisory_for_body = self.advisories.get(params[\"advisory_id\"])","+                if advisory_for_body is None:","                     raise ApiError(404, \"not_found\", \"unknown advisory\")",
+      "                     raise ApiError(404, \"not_found\", \"unknown deployment\")","+            advisory_for_body = None","             if \"advisory_id\" in params:","-                if params[\"advisory_id\"] not in self.advisories:","+                advisory_for_body = self.advisories.get(params[\"advisory_id\"])","+                if advisory_for_body is None:","                     raise ApiError(404, \"not_found\", \"unknown advisory\")"
     ]],
     [2216,2828,[
-      "                 body = _parse_json(raw_body)","-                validate_body(route, body)","+                validate_body(route, body, advisory_for_body)","                 if route in IDEMPOTENT_ROUTES:",
+      "                 body = _parse_json(raw_body)","-                validate_body(route, body)","+                validate_body(route, body, advisory_for_body)","                 if route in IDEMPOTENT_ROUTES:"
     ]],
     [2225,2837,[
       "                 if route == \"exposures\":","-                    query_data = _parse_exposures_query(query, self.accepted_day,","-                                                        self.as_of_min)","-                elif route in (\"summary\", \"get_deployment\"):","-                    query_data = _parse_as_of_only_query(query, self.accepted_day,","-                                                         self.as_of_min)","+                    query_data = _parse_exposures_query(","+                        query, self.accepted_day, self.as_of_min, self.known_min)","+                elif route == \"summary\":","+                    query_data = _parse_summary_query(",
-      "+                        query, self.accepted_day, self.as_of_min, self.known_min)","+                elif route == \"get_deployment\":","+                    query_data = _parse_as_of_only_query(","+                        query, self.accepted_day, self.as_of_min)","             caller_id = _caller_str(caller)",
+      "+                        query, self.accepted_day, self.as_of_min, self.known_min)","+                elif route == \"get_deployment\":","+                    query_data = _parse_as_of_only_query(","+                        query, self.accepted_day, self.as_of_min)","             caller_id = _caller_str(caller)"
     ]],
     [2238,2853,[
       "                     return existing[\"status\"], copy.deepcopy(existing[\"body\"])","+            next_seq = self.seq_counter + 1","             try:","-                if route in IDEMPOTENT_ROUTES and body[\"day\"] < self.accepted_day:","-                    raise ApiError(409, \"stale_time\", \"day is lower than accepted day\")","-                status, response, op = self._op(route, params, body, query_data, caller)","+                if route in IDEMPOTENT_ROUTES:","+                    day = body[\"day\"]","+                    if route == \"scans\":","+                        if day < self.accepted_day - 14 or day < self.scan_floor:",
-      "+                            raise ApiError(409, \"stale_time\",","+                                           \"day is lower than accepted day\")","+                    elif day < self.accepted_day:","+                        raise ApiError(409, \"stale_time\",","+                                       \"day is lower than accepted day\")","+                status, response, op = self._op(","+                    route, params, body, query_data, caller, next_seq)","             except ApiError as exc:",
+      "+                            raise ApiError(409, \"stale_time\",","+                                           \"day is lower than accepted day\")","+                    elif day < self.accepted_day:","+                        raise ApiError(409, \"stale_time\",","+                                       \"day is lower than accepted day\")","+                status, response, op = self._op(","+                    route, params, body, query_data, caller, next_seq)","             except ApiError as exc:"
     ]],
     [2250,2874,[
-      "                 return exc.status, exc.body()","+            if op is not None:","+                op[\"seq\"] = next_seq","+                self.seq_counter = next_seq","+                self.accepted_requests.append({\"seq\": next_seq,","+                                               \"day\": body[\"day\"]})","+                self._rows_cache.clear()","             if op is not None and body is not None:",
-    ]],
+      "                 return exc.status, exc.body()","+            if op is not None:","+                op[\"seq\"] = next_seq","+                self.seq_counter = next_seq","+                self.accepted_requests.append({\"seq\": next_seq,","+                                               \"day\": body[\"day\"]})","+                self._rows_cache.clear()","             if op is not None and body is not None:"
+    ]]
   ],
   "stage-4/selftest.py":[
     [448,448,[
@@ -4596,195 +4670,195 @@ const traceHunks={
       "+                       {‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                        ‹masked›: ‹masked›, ‹masked›: ‹masked›}, h.key())","+        check(st == ‹masked›, ‹masked›)","+        st, body = c.post(‹masked›, ‹masked›,","+                          {‹masked›: ‹masked›, ‹masked›: ‹masked›,","+                           ‹masked›: ‹masked›, ‹masked›: ‹masked›}, h.key())","+        check(st == ‹masked› and body == {‹masked›: {","+            ‹masked›: ‹masked›, ‹masked›: ‹masked›, ‹masked›: ‹masked›,","+            ‹masked›: ‹masked›}}, f\"acceptance {st} {body}\")","+        row_d1 = [r for r in c.get(‹masked›, ‹masked›)[‹masked›][‹masked›]",
       "+                  if r[‹masked›] == ‹masked› and r[‹masked›] == ‹masked›][‹masked›]","+        check(row_d1[‹masked›] == ‹masked› and row_d1[‹masked›] is False","+              and row_d1[‹masked›] == ‹masked›, f\"accepted row {row_d1}\")","+        summary = c.get(‹masked›, ‹masked›)[‹masked›]","+        check(summary[‹masked›] == ‹masked› and summary[‹masked›] == ‹masked›","+              and summary[‹masked›] == ‹masked›, f\"accepted summary {summary}\")","+        row_24 = [r for r in c.get(‹masked›, ‹masked›)[‹masked›][‹masked›]","+                  if r[‹masked›] == ‹masked› and r[‹masked›] == ‹masked›][‹masked›]","+        check(row_24[‹masked›] is None, f\"as_of24 not accepted {row_24}\")","+        # acceptances survive own export/import",
       "+        doc = c.get(‹masked›)[‹masked›]","+        check(doc[‹masked›] == ‹masked›, ‹masked›)","+        h2 = Harness()","+        try:","+            st, _ = h2.client.request(‹masked›, ‹masked›, body=doc)","+            check(st == ‹masked›, ‹masked›)","+            row2 = [r for r in h2.client.get(‹masked›, ‹masked›)[‹masked›][‹masked›]","+                    if r[‹masked›] == ‹masked› and r[‹masked›] == ‹masked›][‹masked›]","+            check(row2[‹masked›] == ‹masked›, ‹masked›)","+            check(h2.client.get(‹masked›)[‹masked›][‹masked›] == doc[‹masked›],",
-      "+                  ‹masked›)","+        finally:","+            h2.close()","+    finally:","+        h.close()","+","+"," def run():",
+      "+                  ‹masked›)","+        finally:","+            h2.close()","+    finally:","+        h.close()","+","+"," def run():"
     ]],
     [452,748,[
-      "     test_stage2_document()","+    test_stage3_document()","+    test_stage4_features()","     test_requires_via_plan_asof()",
+      "     test_stage2_document()","+    test_stage3_document()","+    test_stage4_features()","     test_requires_via_plan_asof()"
     ]],
     [665,963,[
-      "         doc = c.get(‹masked›)[‹masked›]","-        check(doc[‹masked›] == ‹masked›, ‹masked›)","+        check(doc[‹masked›] == ‹masked›, ‹masked›)","         h2 = Harness()",
-    ]],
-  ],
+      "         doc = c.get(‹masked›)[‹masked›]","-        check(doc[‹masked›] == ‹masked›, ‹masked›)","+        check(doc[‹masked›] == ‹masked›, ‹masked›)","         h2 = Harness()"
+    ]]
+  ]
 },
 "554403684b5a7ac9abee72a3b3c3c7444daa8421":{
   "factory/ledger-4.md":[
     [26,26,[
-      " [redacted · local session diagnostic]","+- Received CONTRACTs: Builder 05:32:13Z, Optimizer 05:33:02Z, Evaluator 05:34:46Z, Verifier 05:38:06Z (all UTC). Optimization box from Optimizer's CONTRACT: 75 min ends 06:48:02Z, +10 min handoff grace 06:58:02Z. — `next` = WAIT_BUILD waiting for the first BUILD."," ",
+      " [redacted · local session diagnostic]","+- Received CONTRACTs: Builder 05:32:13Z, Optimizer 05:33:02Z, Evaluator 05:34:46Z, Verifier 05:38:06Z (all UTC). Optimization box from Optimizer's CONTRACT: 75 min ends 06:48:02Z, +10 min handoff grace 06:58:02Z. — `next` = WAIT_BUILD waiting for the first BUILD."," "
     ]],
     [31,32,[
-      " ## Expected next record","-CONTRACT from all four","+BUILD from Builder"," ",
-    ]],
-  ],
+      " ## Expected next record","-CONTRACT from all four","+BUILD from Builder"," "
+    ]]
+  ]
 },
 "02ed2dcea3289efadf7790861d75acff7e298825":{
   "factory/ledger-4.md":[
     [27,27,[
-      " - Received CONTRACTs: Builder 05:32:13Z, Optimizer 05:33:02Z, Evaluator 05:34:46Z, Verifier 05:38:06Z (all UTC). Optimization box from Optimizer's CONTRACT: 75 min ends 06:48:02Z, +10 min handoff grace 06:58:02Z. — `next` = WAIT_BUILD waiting for the first BUILD.","+- Optimizer HANDOFF at 05:48:07Z (module stage-4/policy.py, 526d76a) with a Builder note that stage-4 `build_snapshot` `_exposure_summary` reads missing `svc.exposures_all`; no BUILD on stage 4 yet. — `next` = WAIT_BUILD waiting for the first BUILD."," ",
-    ]],
-  ],
+      " - Received CONTRACTs: Builder 05:32:13Z, Optimizer 05:33:02Z, Evaluator 05:34:46Z, Verifier 05:38:06Z (all UTC). Optimization box from Optimizer's CONTRACT: 75 min ends 06:48:02Z, +10 min handoff grace 06:58:02Z. — `next` = WAIT_BUILD waiting for the first BUILD.","+- Optimizer HANDOFF at 05:48:07Z (module stage-4/policy.py, 526d76a) with a Builder note that stage-4 `build_snapshot` `_exposure_summary` reads missing `svc.exposures_all`; no BUILD on stage 4 yet. — `next` = WAIT_BUILD waiting for the first BUILD."," "
+    ]]
+  ]
 },
 "202ab30059657062e31046d051267e846af878ff":{
   "stage-4/app/policy_runner.py":[
     [310,310,[
       "     \"\"\"First requirement of/on an upgraded package that fails after applying upgrades.\"\"\"","-    running = dict(svc.deployments[dep_id][\"packages\"])","-    moved = set()","+    base = svc.deployments[dep_id][\"packages\"]","+    moved = {}","     for upgrade in dep_upgrades:","-        key = (upgrade[\"ecosystem\"], upgrade[\"package\"])","-        running[key] = upgrade[\"version\"]","-        moved.add(key)","+        moved[(upgrade[\"ecosystem\"], upgrade[\"package\"])] = upgrade[\"version\"]",
       "     for upgrade in extra:","-        key = (upgrade[\"ecosystem\"], upgrade[\"package\"])","-        running[key] = upgrade[\"version\"]","-        moved.add(key)","-    for key in sorted(running):","-        version_text = running[key]","+        moved[(upgrade[\"ecosystem\"], upgrade[\"package\"])] = upgrade[\"version\"]","+    if not moved:","+        return None","+    reverse = svc._reverse_requires(dep_id)",
-      "+    for key in sorted(moved):","+        version_text = moved[key]","         for target_name, parsed_range in svc._release_requires(",
+      "+    for key in sorted(moved):","+        version_text = moved[key]","         for target_name, parsed_range in svc._release_requires("
     ]],
     [325,324,[
       "             target_key = (key[0], target_name)","-            if key in moved or target_key in moved:","-                target_version = running.get(target_key)","-                if target_version is None:","-                    return (key, target_key, parsed_range)","-                order_value = context.order(key[0], target_version)","-                if order_value is None or not in_range(order_value, parsed_range):","-                    return (key, target_key, parsed_range)","+            target_version = moved.get(target_key, base.get(target_key))","+            if target_version is None:",
       "+                return (key, target_key, parsed_range)","+            order_value = context.order(key[0], target_version)","+            if order_value is None or not in_range(order_value, parsed_range):","+                return (key, target_key, parsed_range)","+        order_value = context.order(key[0], version_text)","+        if order_value is None:","+            return (key, key, (None, None))","+        for source_key, parsed_range in reverse.get(key, ()):","+            if source_key in moved:","+                continue",
-      "+            if not in_range(order_value, parsed_range):","+                return (source_key, key, parsed_range)","     return None",
-    ]],
+      "+            if not in_range(order_value, parsed_range):","+                return (source_key, key, parsed_range)","     return None"
+    ]]
   ],
   "stage-4/app/state.py":[
     [1640,1640,[
-      "         self._rows_cache = {}","+        self._scan_via_cache = {}","+        self._reverse_req_cache = {}","+        self._episode_cache = {}","+        self.key_deployments = {}","         self.as_of_min = 0",
+      "         self._rows_cache = {}","+        self._scan_via_cache = {}","+        self._reverse_req_cache = {}","+        self._episode_cache = {}","+        self.key_deployments = {}","         self.as_of_min = 0"
     ]],
     [1672,1676,[
       " ","+    def _reverse_requires(self, dep_id):","+        cached = self._reverse_req_cache.get(dep_id)","+        if cached is not None:","+            return cached","+        reverse = {}","+        for key, version_text in self.deployments[dep_id][\"packages\"].items():","+            for target_name, parsed_range in self._release_requires(","+                    key[0], key[1], version_text):","+                target = (key[0], target_name)",
-      "+                reverse.setdefault(target, []).append((key, parsed_range))","+        self._reverse_req_cache[dep_id] = reverse","+        return reverse","+","     def _compute_via(self, packages):",
+      "+                reverse.setdefault(target, []).append((key, parsed_range))","+        self._reverse_req_cache[dep_id] = reverse","+        return reverse","+","     def _compute_via(self, packages):"
     ]],
     [1801,1818,[
-      "             self.scans_by_dep.setdefault(record[\"deployment_id\"], []).append(record)","+            for item in record[\"packages\"]:","+                key = (item[\"ecosystem\"], item[\"package\"])","+                self.key_deployments.setdefault(key, set()).add(record[\"deployment_id\"])","         self.changes = []",
+      "             self.scans_by_dep.setdefault(record[\"deployment_id\"], []).append(record)","+            for item in record[\"packages\"]:","+                key = (item[\"ecosystem\"], item[\"package\"])","+                self.key_deployments.setdefault(key, set()).add(record[\"deployment_id\"])","         self.changes = []"
     ]],
     [2064,2084,[
-      "                            \"version\": entry[\"version\"], \"day\": yank[\"day\"]})","-        self._rows_cache.clear()"," ",
+      "                            \"version\": entry[\"version\"], \"day\": yank[\"day\"]})","-        self._rows_cache.clear()"," "
     ]],
     [2095,2114,[
-      "         self.advisories_by_pkg.setdefault(key, []).append(aid)","+        self._invalidate_key_episodes(ecosystem, meta[\"package\"])","         self._rows_cache.clear()",
+      "         self.advisories_by_pkg.setdefault(key, []).append(aid)","+        self._invalidate_key_episodes(ecosystem, meta[\"package\"])","         self._rows_cache.clear()"
     ]],
     [2111,2131,[
-      "         })","+        self._invalidate_key_episodes(meta[\"ecosystem\"], meta[\"package\"])","         self._rows_cache.clear()",
+      "         })","+        self._invalidate_key_episodes(meta[\"ecosystem\"], meta[\"package\"])","         self._rows_cache.clear()"
     ]],
     [2114,2135,[
-      "     def _apply_withdrawal(self, aid, day, seq):","-        self.advisories[aid][\"withdrawn_day\"] = day","+        meta = self.advisories[aid]","+        meta[\"withdrawn_day\"] = day","         self.withdrawals[aid] = {\"seq\": seq, \"day\": day}","+        self._invalidate_key_episodes(meta[\"ecosystem\"], meta[\"package\"])","         self._rows_cache.clear()",
+      "     def _apply_withdrawal(self, aid, day, seq):","-        self.advisories[aid][\"withdrawn_day\"] = day","+        meta = self.advisories[aid]","+        meta[\"withdrawn_day\"] = day","         self.withdrawals[aid] = {\"seq\": seq, \"day\": day}","+        self._invalidate_key_episodes(meta[\"ecosystem\"], meta[\"package\"])","         self._rows_cache.clear()"
     ]],
     [2131,2154,[
-      "         self.scans_by_dep.setdefault(dep_id, []).append(record)","+        for item in record[\"packages\"]:","+            key = (item[\"ecosystem\"], item[\"package\"])","+            self.key_deployments.setdefault(key, set()).add(dep_id)","+        self._invalidate_dep_episodes(dep_id)","+        self._reverse_req_cache.pop(dep_id, None)","         scans = self.scans_by_dep[dep_id]",
+      "         self.scans_by_dep.setdefault(dep_id, []).append(record)","+        for item in record[\"packages\"]:","+            key = (item[\"ecosystem\"], item[\"package\"])","+            self.key_deployments.setdefault(key, set()).add(dep_id)","+        self._invalidate_dep_episodes(dep_id)","+        self._reverse_req_cache.pop(dep_id, None)","         scans = self.scans_by_dep[dep_id]"
     ]],
     [2153,2181,[
-      "         self.as_of_history.append(copy.deepcopy(stored))","-        self._rows_cache.clear()"," ",
+      "         self.as_of_history.append(copy.deepcopy(stored))","-        self._rows_cache.clear()"," "
     ]],
     [2199,2226,[
-      " ","+    def _invalidate_dep_episodes(self, dep_id):","+        self._episode_cache.pop(dep_id, None)","+","+    def _invalidate_key_episodes(self, ecosystem, package):","+        for dep_id in self.key_deployments.get((ecosystem, package), ()):","+            self._episode_cache.pop(dep_id, None)","+","     # -- exposure replay and history reads --",
+      " ","+    def _invalidate_dep_episodes(self, dep_id):","+        self._episode_cache.pop(dep_id, None)","+","+    def _invalidate_key_episodes(self, ecosystem, package):","+        for dep_id in self.key_deployments.get((ecosystem, package), ()):","+            self._episode_cache.pop(dep_id, None)","+","     # -- exposure replay and history reads --"
     ]],
     [2203,2237,[
-      "         context = {\"adv_events\": {}, \"severity\": {}, \"exploited_day\": {},","-                   \"accepted_until\": {}}","+                   \"accepted_until\": {}, \"adv_by_key\": {}, \"adv_key\": {}}","         for aid, meta in self.advisories.items():",
+      "         context = {\"adv_events\": {}, \"severity\": {}, \"exploited_day\": {},","-                   \"accepted_until\": {}}","+                   \"accepted_until\": {}, \"adv_by_key\": {}, \"adv_key\": {}}","         for aid, meta in self.advisories.items():"
     ]],
     [2222,2256,[
-      "                 context[\"adv_events\"][aid] = events","+                key = (meta[\"ecosystem\"], meta[\"package\"])","+                context[\"adv_by_key\"].setdefault(key, []).append(aid)","+                context[\"adv_key\"][aid] = key","             if severity is not None:",
+      "                 context[\"adv_events\"][aid] = events","+                key = (meta[\"ecosystem\"], meta[\"package\"])","+                context[\"adv_by_key\"].setdefault(key, []).append(aid)","+                context[\"adv_key\"][aid] = key","             if severity is not None:"
     ]],
     [2254,2291,[
-      "                 run_keys.add(key)","-            moments.append((scan[\"day\"], scan[\"seq\"], 0, packages, None))","+            moments.append((scan[\"day\"], scan[\"seq\"], 0, packages,","+                            (dep_id, scan[\"seq\"])))","+        adv_by_key = context[\"adv_by_key\"]","         for key in run_keys:","-            for aid in self.advisories_by_pkg.get(key, ()):","+            for aid in adv_by_key.get(key, ()):","                 for event in context[\"adv_events\"].get(aid, ()):",
+      "                 run_keys.add(key)","-            moments.append((scan[\"day\"], scan[\"seq\"], 0, packages, None))","+            moments.append((scan[\"day\"], scan[\"seq\"], 0, packages,","+                            (dep_id, scan[\"seq\"])))","+        adv_by_key = context[\"adv_by_key\"]","         for key in run_keys:","-            for aid in self.advisories_by_pkg.get(key, ()):","+            for aid in adv_by_key.get(key, ()):","                 for event in context[\"adv_events\"].get(aid, ()):"
     ]],
     [2260,2299,[
-      "         moments.sort(key=lambda m: (m[0], m[1]))","+        adv_key = context[\"adv_key\"]","         running = None",
+      "         moments.sort(key=lambda m: (m[0], m[1]))","+        adv_key = context[\"adv_key\"]","         running = None"
     ]],
     [2268,2308,[
       "                 running = payload_a","-                via_map = self._compute_via(running)","-                changed_ids = set()","+                cache_key = payload_b","+                via_map = self._scan_via_cache.get(cache_key)","+                if via_map is None:","+                    via_map = self._compute_via(running)","+                    self._scan_via_cache[cache_key] = via_map","+                changed = set()","                 for key in running:",
-      "-                    changed_ids.update(self.advisories_by_pkg.get(key, ()))","-                changed_ids.update(held.keys())","-                changed_ids = sorted(changed_ids)","+                    changed.update(adv_by_key.get(key, ()))","+                changed.update(held.keys())","             else:",
+      "-                    changed_ids.update(self.advisories_by_pkg.get(key, ()))","-                changed_ids.update(held.keys())","-                changed_ids = sorted(changed_ids)","+                    changed.update(adv_by_key.get(key, ()))","+                changed.update(held.keys())","             else:"
     ]],
     [2283,2326,[
       "                     continue","-                changed_ids = [aid]","-            for aid in changed_ids:","-                advisory = self.advisories[aid]","-                key = (advisory[\"ecosystem\"], advisory[\"package\"])","-                version_text = running.get(key) if running is not None else None","+                changed = (aid,)","+            for aid in changed:","                 state = adv_state.get(aid)","-                ok = (version_text is not None and state is not None",
       "-                      and in_ranges(self._order(key[0], version_text), state[0]))","-                if not ok:","-                    if aid in held:","-                        held.pop(aid)[\"closed\"] = day","-                    continue","                 record = held.get(aid)","+                if state is None:","+                    if record is not None:","+                        record[\"closed\"] = day","+                        del held[aid]",
-      "+                    continue","+                key = adv_key[aid]","+                version_text = running.get(key) if running is not None else None","+                if version_text is None or \\","+                        not in_ranges(self._order(key[0], version_text), state[0]):","+                    if record is not None:","+                        record[\"closed\"] = day","+                        del held[aid]","+                    continue","                 if record is None:",
+      "+                    continue","+                key = adv_key[aid]","+                version_text = running.get(key) if running is not None else None","+                if version_text is None or \\","+                        not in_ranges(self._order(key[0], version_text), state[0]):","+                    if record is not None:","+                        record[\"closed\"] = day","+                        del held[aid]","+                    continue","                 if record is None:"
     ]],
     [2302,2349,[
-      "                     made.append(record)","-                change = {\"day\": day, \"version\": version_text,","-                          \"via\": list(via_map.get(key, []))}","+                via_list = via_map.get(key, ())","                 changes = record[\"changes\"]",
+      "                     made.append(record)","-                change = {\"day\": day, \"version\": version_text,","-                          \"via\": list(via_map.get(key, []))}","+                via_list = via_map.get(key, ())","                 changes = record[\"changes\"]"
     ]],
     [2307,2353,[
       "                     changes.pop()","-                if not changes or changes[-1][\"version\"] != change[\"version\"] \\","-                        or changes[-1][\"via\"] != change[\"via\"]:","-                    changes.append(change)","+                if not changes or changes[-1][\"version\"] != version_text \\","+                        or changes[-1][\"via\"] != via_list:","+                    changes.append({\"day\": day, \"version\": version_text,","+                                    \"via\": list(via_list)})","         return made"," ",
       "+    def _build_row_context(self, as_of, cutoff):","+        context = {\"severity\": {}, \"exploited_day\": {}, \"accepted_until\": {}}","+        for aid, meta in self.advisories.items():","+            severity = None","+            for rev in self.advisory_revisions[aid]:","+                if cutoff is not None and rev[\"seq\"] >= cutoff:","+                    continue","+                if rev[\"day\"] <= as_of:","+                    severity = rev[\"severity\"]","+            if severity is not None:",
       "+                context[\"severity\"][aid] = severity","+            exploited = None","+            for event in self.exploit_events[aid]:","+                if cutoff is None or event[\"seq\"] < cutoff:","+                    exploited = event[\"exploited_day\"]","+            if exploited is not None:","+                context[\"exploited_day\"][aid] = exploited","+        for acc in self.acceptances:","+            if cutoff is not None and acc[\"seq\"] >= cutoff:","+                continue",
-      "+            if acc[\"from\"] <= as_of <= acc[\"until\"]:","+                key = (acc[\"deployment_id\"], acc[\"advisory_id\"])","+                current = context[\"accepted_until\"].get(key)","+                if current is None or acc[\"until\"] > current:","+                    context[\"accepted_until\"][key] = acc[\"until\"]","+        return context","+","     def rows_at(self, as_of, cutoff=None):",
+      "+            if acc[\"from\"] <= as_of <= acc[\"until\"]:","+                key = (acc[\"deployment_id\"], acc[\"advisory_id\"])","+                current = context[\"accepted_until\"].get(key)","+                if current is None or acc[\"until\"] > current:","+                    context[\"accepted_until\"][key] = acc[\"until\"]","+        return context","+","     def rows_at(self, as_of, cutoff=None):"
     ]],
     [2319,2393,[
       "             self._rows_cache.clear()","-        context = self._build_replay_context(as_of, cutoff)","+        episode_context = None","+        row_context = self._build_row_context(as_of, cutoff)","         rows = []","         for dep_id in sorted(self.deployments):","-            for record in self._replay_deployment(dep_id, as_of, cutoff, context):","+            dep_cache = self._episode_cache.setdefault(dep_id, {})","+            episodes = dep_cache.get(cutoff)","+            if episodes is None:",
-      "+                if episode_context is None:","+                    episode_context = self._build_replay_context(","+                        self.accepted_day, cutoff)","+                episodes = self._replay_deployment(","+                    dep_id, self.accepted_day, cutoff, episode_context)","+                dep_cache[cutoff] = episodes","+            for record in episodes:","                 if record[\"opened_day\"] > as_of:",
+      "+                if episode_context is None:","+                    episode_context = self._build_replay_context(","+                        self.accepted_day, cutoff)","+                episodes = self._replay_deployment(","+                    dep_id, self.accepted_day, cutoff, episode_context)","+                dep_cache[cutoff] = episodes","+            for record in episodes:","                 if record[\"opened_day\"] > as_of:"
     ]],
     [2327,2411,[
       "                     continue","-                changes = [c for c in record[\"changes\"] if c[\"day\"] <= as_of]","-                if not changes:","+                last = None","+                for change in record[\"changes\"]:","+                    if change[\"day\"] <= as_of:","+                        last = change","+                    else:","+                        break","+                if last is None:",
       "                     continue","-                last = changes[-1]","                 aid = record[\"advisory_id\"]","                 advisory = self.advisories[aid]","-                severity = context[\"severity\"].get(aid, advisory[\"severity\"])","+                severity = row_context[\"severity\"].get(aid, advisory[\"severity\"])","                 fix_by = record[\"opened_day\"] + self._delta(severity)","-                exploited_day = context[\"exploited_day\"].get(aid)","+                exploited_day = row_context[\"exploited_day\"].get(aid)","                 exploited = exploited_day is not None and exploited_day <= as_of",
-      "-                accepted_until = context[\"accepted_until\"].get((dep_id, aid))","+                accepted_until = row_context[\"accepted_until\"].get((dep_id, aid))","                 overdue = as_of > fix_by and accepted_until is None",
+      "-                accepted_until = context[\"accepted_until\"].get((dep_id, aid))","+                accepted_until = row_context[\"accepted_until\"].get((dep_id, aid))","                 overdue = as_of > fix_by and accepted_until is None"
     ]],
     [2667,2755,[
-      "             self.freezes.append(copy.deepcopy(freeze_record))","-            self._rows_cache.clear()","             return 201, {\"freeze\": dict(freeze_record)}, \\",
+      "             self.freezes.append(copy.deepcopy(freeze_record))","-            self._rows_cache.clear()","             return 201, {\"freeze\": dict(freeze_record)}, \\"
     ]],
     [2879,2966,[
-      "                                                \"day\": body[\"day\"]})","-                self._rows_cache.clear()","             if op is not None and body is not None:",
-    ]],
-  ],
+      "                                                \"day\": body[\"day\"]})","-                self._rows_cache.clear()","             if op is not None and body is not None:"
+    ]]
+  ]
 },
 "261871d44e22e28b680ed5320302a2fd9817de74":{
   "factory/ledger-4.md":[
     [28,28,[
-      " - Optimizer HANDOFF at 05:48:07Z (module stage-4/policy.py, 526d76a) with a Builder note that stage-4 `build_snapshot` `_exposure_summary` reads missing `svc.exposures_all`; no BUILD on stage 4 yet. — `next` = WAIT_BUILD waiting for the first BUILD.","+- NUDGED Builder at 06:05Z: `Awaited: BUILD on stage 4` — `next` = NUDGE:Builder, no record from Builder for over 15 min (Builder's latest commit 202ab300 at 06:04:04Z, not yet posted as BUILD)."," ",
-    ]],
-  ],
+      " - Optimizer HANDOFF at 05:48:07Z (module stage-4/policy.py, 526d76a) with a Builder note that stage-4 `build_snapshot` `_exposure_summary` reads missing `svc.exposures_all`; no BUILD on stage 4 yet. — `next` = WAIT_BUILD waiting for the first BUILD.","+- NUDGED Builder at 06:05Z: `Awaited: BUILD on stage 4` — `next` = NUDGE:Builder, no record from Builder for over 15 min (Builder's latest commit 202ab300 at 06:04:04Z, not yet posted as BUILD)."," "
+    ]]
+  ]
 },
 "b44eedebdfda9cc4118fdf5a738c9454fc2db05a":{
   "stage-4/app/policy_runner.py":[
     [139,139,[
-      " def _exposure_summary(svc, day):","+    episodes = svc._cached_episodes()","     by_dep = {dep_id: {\"opened\": 0, \"closed\": 0, \"open_days\": 0}",
+      " def _exposure_summary(svc, day):","+    episodes = svc._cached_episodes()","     by_dep = {dep_id: {\"opened\": 0, \"closed\": 0, \"open_days\": 0}"
     ]],
     [145,146,[
-      "     current_day = max(day, svc.accepted_day)","-    for exp in svc.exposures_all:","+    for exp in episodes:","         dep_id = exp[\"deployment_id\"]","-        entry = by_dep.get(dep_id)","-        if entry is None:","-            entry = {\"opened\": 0, \"closed\": 0, \"open_days\": 0}","-            by_dep[dep_id] = entry","+        entry = by_dep.setdefault(dep_id, {\"opened\": 0, \"closed\": 0, \"open_days\": 0})","         entry[\"opened\"] += 1",
+      "     current_day = max(day, svc.accepted_day)","-    for exp in svc.exposures_all:","+    for exp in episodes:","         dep_id = exp[\"deployment_id\"]","-        entry = by_dep.get(dep_id)","-        if entry is None:","-            entry = {\"opened\": 0, \"closed\": 0, \"open_days\": 0}","-            by_dep[dep_id] = entry","+        entry = by_dep.setdefault(dep_id, {\"opened\": 0, \"closed\": 0, \"open_days\": 0})","         entry[\"opened\"] += 1"
     ]],
     [154,152,[
       "         opened_by_day[opened_text] = opened_by_day.get(opened_text, 0) + 1","-        if exp[\"closed_day\"] is not None:","-            closed = exp[\"closed_day\"]","+        closed_day = exp[\"closed\"]","+        if closed_day is not None:","             closed_count += 1","             entry[\"closed\"] += 1","-            closed_text = str(closed)","+            closed_text = str(closed_day)","             closed_by_day[closed_text] = closed_by_day.get(closed_text, 0) + 1",
-      "-            held = max(0, closed - exp[\"opened_day\"])","+            held = max(0, closed_day - exp[\"opened_day\"])","         else:",
+      "-            held = max(0, closed - exp[\"opened_day\"])","+            held = max(0, closed_day - exp[\"opened_day\"])","         else:"
     ]],
     [165,163,[
-      "     return {","-        \"opened_count\": len(svc.exposures_all),","+        \"opened_count\": len(episodes),","         \"closed_count\": closed_count,",
+      "     return {","-        \"opened_count\": len(svc.exposures_all),","+        \"opened_count\": len(episodes),","         \"closed_count\": closed_count,"
     ]],
     [259,257,[
       "         \"frozen_deployments\": sorted(frozen),","-        \"acceptances\": copy.deepcopy(svc.acceptances),","-        \"advisory_revisions\": {aid: [{\"seq\": rev[\"seq\"], \"day\": rev[\"day\"],","-                                      \"ranges\": [{\"introduced\": r[\"introduced\"],","-                                                  \"fixed\": r[\"fixed\"]}","-                                                 for r in rev[\"ranges\"]],","-                                      \"severity\": rev[\"severity\"]}","-                                     for rev in svc.advisory_revisions[aid]]","-                               for aid in sorted(svc.advisory_revisions)},","+        \"acceptances\": [{\"deployment_id\": a[\"deployment_id\"],",
       "+                         \"advisory_id\": a[\"advisory_id\"],","+                         \"from\": a[\"from\"], \"until\": a[\"until\"]}","+                        for a in svc.acceptances],","+        \"amendments\": [{\"advisory_id\": aid, \"day\": rev[\"day\"],","+                        \"ranges\": [{\"introduced\": r[\"introduced\"],","+                                    \"fixed\": r[\"fixed\"]} for r in rev[\"ranges\"]],","+                        \"severity\": rev[\"severity\"]}","+                       for aid in sorted(svc.advisory_revisions)","+                       for rev in svc.advisory_revisions[aid][1:]],","+        \"withdrawals\": [{\"advisory_id\": aid, \"day\": wd[\"day\"]}",
-      "+                        for aid, wd in sorted(svc.withdrawals.items())","+                        if wd is not None],","         \"scan_summary\": _scan_summary(svc),",
-    ]],
+      "+                        for aid, wd in sorted(svc.withdrawals.items())","+                        if wd is not None],","         \"scan_summary\": _scan_summary(svc),"
+    ]]
   ],
   "stage-4/app/state.py":[
     [1863,1863,[
       " ","+    def _cached_episodes(self):","+        context = None","+        episodes = []","+        for dep_id in sorted(self.deployments):","+            dep_cache = self._episode_cache.setdefault(dep_id, {})","+            found = dep_cache.get(None)","+            if found is None:","+                if context is None:","+                    context = self._build_replay_context(self.accepted_day, None)",
-      "+                found = self._replay_deployment(dep_id, self.accepted_day,","+                                                None, context)","+                dep_cache[None] = found","+            episodes.extend(found)","+        return episodes","+","     def _replay_episodes_for_export(self):",
+      "+                found = self._replay_deployment(dep_id, self.accepted_day,","+                                                None, context)","+                dep_cache[None] = found","+            episodes.extend(found)","+        return episodes","+","     def _replay_episodes_for_export(self):"
     ]],
     [1868,1883,[
-      "         for dep_id in sorted(self.deployments):","-            for rec in self._replay_deployment(dep_id, as_of, None, context):","+            episodes = self._episode_cache.setdefault(dep_id, {}).get(None)","+            if episodes is None:","+                episodes = self._replay_deployment(dep_id, as_of, None, context)","+                self._episode_cache.setdefault(dep_id, {})[None] = episodes","+            for rec in episodes:","                 changes = rec[\"changes\"]",
-    ]],
-  ],
+      "         for dep_id in sorted(self.deployments):","-            for rec in self._replay_deployment(dep_id, as_of, None, context):","+            episodes = self._episode_cache.setdefault(dep_id, {}).get(None)","+            if episodes is None:","+                episodes = self._replay_deployment(dep_id, as_of, None, context)","+                self._episode_cache.setdefault(dep_id, {})[None] = episodes","+            for rec in episodes:","                 changes = rec[\"changes\"]"
+    ]]
+  ]
 },
 "e29771db362b957c711e85fed233ca60101b783a":{
   "factory/ledger-4.md":[
     [29,29,[
       " - NUDGED Builder at 06:05Z: `Awaited: BUILD on stage 4` — `next` = NUDGE:Builder, no record from Builder for over 15 min (Builder's latest commit 202ab300 at 06:04:04Z, not yet posted as BUILD).","+- Builder BUILD 261871d44e22e28b680ed5320302a2fd9817de74 at 06:07:37Z (POLICY_SWITCH=reference; tree includes 202ab300); Verifier ACCEPT 261871d4 at 06:12:25Z (`Not run: none`, D1..D14 pass). Builder moved HEAD to b44eede (06:10:46Z, snapshot summary fix and field alignment) and is editing config/state toward the optimized switch. — waiting Evaluator verdict on 261871d4 and Builder's optimized BUILD."," "," ## Current sha","-none","+261871d44e22e28b680ed5320302a2fd9817de74"," "," ## Expected next record","-BUILD from Builder","+PASS or FAIL from Evaluator on 261871d4; BUILD from Builder",
-      " ",
-    ]],
-  ],
+      " "
+    ]]
+  ]
 },
 "bcedcfb31ad67367fc30b03f68e6306448390da8":{
   "factory/ledger-4.md":[
     [30,30,[
-      " - Builder BUILD 261871d44e22e28b680ed5320302a2fd9817de74 at 06:07:37Z (POLICY_SWITCH=reference; tree includes 202ab300); Verifier ACCEPT 261871d4 at 06:12:25Z (`Not run: none`, D1..D14 pass). Builder moved HEAD to b44eede (06:10:46Z, snapshot summary fix and field alignment) and is editing config/state toward the optimized switch. — waiting Evaluator verdict on 261871d4 and Builder's optimized BUILD.","+- Evaluator FAIL on 261871d4 at 06:26:56Z: `Failed: latency` — over 1 s at max volume (POST /plans 1063.26 ms, GET /exposures 1047.83-1300.56 ms; p99 23.49 ms, max 1300.56 ms, budget 1000 ms). `next` = FIX:261871d4 rejected or failed; fix round 1; optimization box open. `FIX sent for 261871d44e22e28b680ed5320302a2fd9817de74` to Builder (owner: Builder, service latency gate, not objective-only). — fix round 1 opened."," ",
+      " - Builder BUILD 261871d44e22e28b680ed5320302a2fd9817de74 at 06:07:37Z (POLICY_SWITCH=reference; tree includes 202ab300); Verifier ACCEPT 261871d4 at 06:12:25Z (`Not run: none`, D1..D14 pass). Builder moved HEAD to b44eede (06:10:46Z, snapshot summary fix and field alignment) and is editing config/state toward the optimized switch. — waiting Evaluator verdict on 261871d4 and Builder's optimized BUILD.","+- Evaluator FAIL on 261871d4 at 06:26:56Z: `Failed: latency` — over 1 s at max volume (POST /plans 1063.26 ms, GET /exposures 1047.83-1300.56 ms; p99 23.49 ms, max 1300.56 ms, budget 1000 ms). `next` = FIX:261871d4 rejected or failed; fix round 1; optimization box open. `FIX sent for 261871d44e22e28b680ed5320302a2fd9817de74` to Builder (owner: Builder, service latency gate, not objective-only). — fix round 1 opened."," "
     ]],
     [35,36,[
-      " ## Expected next record","-PASS or FAIL from Evaluator on 261871d4; BUILD from Builder","+BUILD from Builder after FIX round 1"," "," ## Fix rounds used","-0","+1"," ",
-    ]],
-  ],
+      " ## Expected next record","-PASS or FAIL from Evaluator on 261871d4; BUILD from Builder","+BUILD from Builder after FIX round 1"," "," ## Fix rounds used","-0","+1"," "
+    ]]
+  ]
 },
 "3c8e37e8a14e53281e24ef2a189d2d416feaa66c":{
   "stage-4/app/config.py":[
     [7,7,[
-      " ","-POLICY_SWITCH = \"reference\"","+POLICY_SWITCH = \"optimized\"",
-    ]],
+      " ","-POLICY_SWITCH = \"reference\"","+POLICY_SWITCH = \"optimized\""
+    ]]
   ],
   "stage-4/app/state.py":[
     [1641,1641,[
       "         self._scan_via_cache = {}","+        self._scan_adv_cache = {}","+        self._scan_candidates_cache = {}","+        self._scan_order_cache = {}","         self._reverse_req_cache = {}","-        self._episode_cache = {}","+        self._current_replay = {}","+        self._cutoff_states = {}","+        self._dep_moments = {}","+        self.key_advisory_events = {}",
-      "         self.key_deployments = {}",
+      "         self.key_deployments = {}"
     ]],
     [1811,1817,[
       "             self.advisories_by_pkg.setdefault(key, []).append(aid)","+            for rev in revisions:","+                self.key_advisory_events.setdefault(key, []).append({","+                    \"seq\": rev[\"seq\"], \"day\": rev[\"day\"], \"kind\": \"set\",","+                    \"advisory_id\": aid, \"parsed\": rev[\"parsed\"],","+                    \"severity\": rev[\"severity\"]})","+            if withdrawal is not None:","+                self.key_advisory_events.setdefault(key, []).append({","+                    \"seq\": withdrawal[\"seq\"], \"day\": withdrawal[\"day\"],","+                    \"kind\": \"withdraw\", \"advisory_id\": aid,",
-      "+                    \"parsed\": None, \"severity\": None})","+        for events in self.key_advisory_events.values():","+            events.sort(key=lambda e: e[\"seq\"])","         self.scans = []",
+      "+                    \"parsed\": None, \"severity\": None})","+        for events in self.key_advisory_events.values():","+            events.sort(key=lambda e: e[\"seq\"])","         self.scans = []"
     ]],
     [1863,1881,[
       " ","+    def _replay_step(self, state, day, kind, payload_a, payload_b):","+        dep_id = state[\"dep_id\"]","+        running = state[\"running\"]","+        if kind == 0:","+            running = payload_a","+            state[\"running\"] = running","+            cache_key = payload_b","+            via_map = self._scan_via_cache.get(cache_key)","+            if via_map is None:",
@@ -4807,7 +4881,7 @@ const traceHunks={
       "+        if not new_scans and not new_adv:","+            return state[\"made\"]","+        moments = []","+        for scan in new_scans:","+            packages = {}","+            for item in scan[\"packages\"]:","+                key = (item[\"ecosystem\"], item[\"package\"])","+                packages[key] = item[\"version\"]","+            moments.append((scan[\"day\"], scan[\"seq\"], 0, packages,","+                            (dep_id, scan[\"seq\"])))",
       "+        for ev in new_adv:","+            moments.append((ev[\"day\"], ev[\"seq\"], 1, ev[\"advisory_id\"],","+                            (ev[\"day\"], ev[\"seq\"], ev[\"kind\"], ev[\"parsed\"],","+                             ev[\"severity\"])))","+        moments.sort(key=lambda m: (m[0], m[1]))","+        for day, seq, kind, payload_a, payload_b in moments:","+            self._replay_step(state, day, kind, payload_a, payload_b)","+            if seq > state[\"last_seq\"]:","+                state[\"last_seq\"] = seq","+            if day > state[\"last_day\"]:",
       "+                state[\"last_day\"] = day","+        return state[\"made\"]","+","     def _cached_episodes(self):","-        context = None","         episodes = []","         for dep_id in sorted(self.deployments):","-            dep_cache = self._episode_cache.setdefault(dep_id, {})","-            found = dep_cache.get(None)","-            if found is None:",
-      "-                if context is None:","-                    context = self._build_replay_context(self.accepted_day, None)","-                found = self._replay_deployment(dep_id, self.accepted_day,","-                                                None, context)","-                dep_cache[None] = found","-            episodes.extend(found)","+            episodes.extend(self._current_episodes(dep_id))","         return episodes",
+      "-                if context is None:","-                    context = self._build_replay_context(self.accepted_day, None)","-                found = self._replay_deployment(dep_id, self.accepted_day,","-                                                None, context)","-                dep_cache[None] = found","-            episodes.extend(found)","+            episodes.extend(self._current_episodes(dep_id))","         return episodes"
     ]],
     [1880,2081,[
       "         as_of = self.accepted_day","-        context = self._build_replay_context(as_of, None)","+        context = self._build_row_context(as_of, None)","         rows = []","-        for dep_id in sorted(self.deployments):","-            episodes = self._episode_cache.setdefault(dep_id, {}).get(None)","-            if episodes is None:","-                episodes = self._replay_deployment(dep_id, as_of, None, context)","-                self._episode_cache.setdefault(dep_id, {})[None] = episodes","-            for rec in episodes:",
@@ -4815,24 +4889,24 @@ const traceHunks={
       "-                    \"advisory_id\": rec[\"advisory_id\"],","-                    \"ecosystem\": rec[\"ecosystem\"],","-                    \"package\": rec[\"package\"],","-                    \"version\": last[\"version\"],","-                    \"via\": list(last[\"via\"]),","-                    \"opened_day\": opened,","-                    \"fix_by\": opened + self._delta(severity),","-                    \"closed_day\": rec[\"closed\"],","-                    \"history\": [{\"day\": c[\"day\"], \"version\": c[\"version\"],","-                                 \"via\": list(c[\"via\"])} for c in changes],",
       "-                })","+        for rec in self._cached_episodes():","+            changes = rec[\"changes\"]","+            if not changes:","+                continue","+            last = changes[-1]","+            advisory = self.advisories[rec[\"advisory_id\"]]","+            severity = context[\"severity\"].get(rec[\"advisory_id\"],","+                                               advisory[\"severity\"])","+            opened = rec[\"opened_day\"]",
       "+            rows.append({","+                \"deployment_id\": rec[\"deployment_id\"],","+                \"advisory_id\": rec[\"advisory_id\"],","+                \"ecosystem\": rec[\"ecosystem\"],","+                \"package\": rec[\"package\"],","+                \"version\": last[\"version\"],","+                \"via\": list(last[\"via\"]),","+                \"opened_day\": opened,","+                \"fix_by\": opened + self._delta(severity),","+                \"closed_day\": rec[\"closed\"],",
-      "+                \"history\": [{\"day\": c[\"day\"], \"version\": c[\"version\"],","+                             \"via\": list(c[\"via\"])} for c in changes],","+            })","         rows.sort(key=lambda e: (e[\"deployment_id\"], e[\"advisory_id\"],",
+      "+                \"history\": [{\"day\": c[\"day\"], \"version\": c[\"version\"],","+                             \"via\": list(c[\"via\"])} for c in changes],","+            })","         rows.sort(key=lambda e: (e[\"deployment_id\"], e[\"advisory_id\"],"
     ]],
     [2133,2329,[
-      "         self.advisories_by_pkg.setdefault(key, []).append(aid)","+        self._scan_adv_cache.clear()","+        self._scan_candidates_cache.clear()","+        self.key_advisory_events.setdefault(key, []).append({","+            \"seq\": seq, \"day\": advisory[\"published_day\"], \"kind\": \"set\",","+            \"advisory_id\": aid,","+            \"parsed\": self.advisory_revisions[aid][0][\"parsed\"],","+            \"severity\": advisory[\"severity\"]})","         self._invalidate_key_episodes(ecosystem, meta[\"package\"])",
+      "         self.advisories_by_pkg.setdefault(key, []).append(aid)","+        self._scan_adv_cache.clear()","+        self._scan_candidates_cache.clear()","+        self.key_advisory_events.setdefault(key, []).append({","+            \"seq\": seq, \"day\": advisory[\"published_day\"], \"kind\": \"set\",","+            \"advisory_id\": aid,","+            \"parsed\": self.advisory_revisions[aid][0][\"parsed\"],","+            \"severity\": advisory[\"severity\"]})","         self._invalidate_key_episodes(ecosystem, meta[\"package\"])"
     ]],
     [2150,2353,[
-      "         })","+        self.key_advisory_events.setdefault((meta[\"ecosystem\"], meta[\"package\"]), []).append({","+            \"seq\": seq, \"day\": day, \"kind\": \"set\", \"advisory_id\": aid,","+            \"parsed\": parsed, \"severity\": severity})","         self._invalidate_key_episodes(meta[\"ecosystem\"], meta[\"package\"])",
+      "         })","+        self.key_advisory_events.setdefault((meta[\"ecosystem\"], meta[\"package\"]), []).append({","+            \"seq\": seq, \"day\": day, \"kind\": \"set\", \"advisory_id\": aid,","+            \"parsed\": parsed, \"severity\": severity})","         self._invalidate_key_episodes(meta[\"ecosystem\"], meta[\"package\"])"
     ]],
     [2157,2363,[
-      "         self.withdrawals[aid] = {\"seq\": seq, \"day\": day}","+        self.key_advisory_events.setdefault((meta[\"ecosystem\"], meta[\"package\"]), []).append({","+            \"seq\": seq, \"day\": day, \"kind\": \"withdraw\", \"advisory_id\": aid,","+            \"parsed\": None, \"severity\": None})","         self._invalidate_key_episodes(meta[\"ecosystem\"], meta[\"package\"])",
+      "         self.withdrawals[aid] = {\"seq\": seq, \"day\": day}","+        self.key_advisory_events.setdefault((meta[\"ecosystem\"], meta[\"package\"]), []).append({","+            \"seq\": seq, \"day\": day, \"kind\": \"withdraw\", \"advisory_id\": aid,","+            \"parsed\": None, \"severity\": None})","         self._invalidate_key_episodes(meta[\"ecosystem\"], meta[\"package\"])"
     ]],
     [2246,2455,[
       "     def _invalidate_dep_episodes(self, dep_id):","-        self._episode_cache.pop(dep_id, None)","+        self._cutoff_states.clear()","+        self._dep_moments.pop(dep_id, None)"," ","     def _invalidate_key_episodes(self, ecosystem, package):","-        for dep_id in self.key_deployments.get((ecosystem, package), ()):","-            self._episode_cache.pop(dep_id, None)","+        self._cutoff_states.clear()","+        self._dep_moments.clear()",
-      " ",
+      " "
     ]],
     [2296,2506,[
       " ","-    def _replay_deployment(self, dep_id, as_of, cutoff, context):","-        scans = [s for s in self.scans_by_dep.get(dep_id, ())","-                 if s[\"day\"] <= as_of and (cutoff is None or s[\"seq\"] < cutoff)]","-        if not scans:","-            return []","-        scans_sorted = sorted(scans, key=lambda s: (s[\"day\"], s[\"seq\"]))","+    def _dep_all_moments(self, dep_id):","+        cached = self._dep_moments.get(dep_id)","+        if cached is not None:",
-      "+            return cached","         moments = []","         run_keys = set()","-        for scan in scans_sorted:","+        for scan in self.scans_by_dep.get(dep_id, ()):","             packages = {}",
+      "+            return cached","         moments = []","         run_keys = set()","-        for scan in scans_sorted:","+        for scan in self.scans_by_dep.get(dep_id, ()):","             packages = {}"
     ]],
     [2312,2520,[
       "                             (dep_id, scan[\"seq\"])))","-        adv_by_key = context[\"adv_by_key\"]","         for key in run_keys:","-            for aid in adv_by_key.get(key, ()):","-                for event in context[\"adv_events\"].get(aid, ()):","-                    moments.append((event[0], event[1], 1, aid, event))","+            for ev in self.key_advisory_events.get(key, ()):","+                moments.append((ev[\"day\"], ev[\"seq\"], 1, ev[\"advisory_id\"],","+                                (ev[\"day\"], ev[\"seq\"], ev[\"kind\"],","+                                 ev[\"parsed\"], ev[\"severity\"])))",
@@ -4853,58 +4927,58 @@ const traceHunks={
       "+                    break","+        if rebuild:","+            state = self._build_cutoff_state(dep_id, cutoff)","+            self._cutoff_states[dep_id] = state","+            return state[\"made\"]","+        if not new_scans and not new_adv:","+            state[\"cutoff\"] = cutoff","+            return state[\"made\"]","+        moments = []","+        for scan in new_scans:",
       "+            packages = {}","+            for item in scan[\"packages\"]:","+                key = (item[\"ecosystem\"], item[\"package\"])","+                packages[key] = item[\"version\"]","+            moments.append((scan[\"day\"], scan[\"seq\"], 0, packages,","+                            (dep_id, scan[\"seq\"])))","+        for ev in new_adv:","+            moments.append((ev[\"day\"], ev[\"seq\"], 1, ev[\"advisory_id\"],","+                            (ev[\"day\"], ev[\"seq\"], ev[\"kind\"], ev[\"parsed\"],","+                             ev[\"severity\"])))",
       "+        moments.sort(key=lambda m: (m[0], m[1]))","+        for day, seq, kind, payload_a, payload_b in moments:","+            self._replay_step(state, day, kind, payload_a, payload_b)","+            if seq > state[\"last_seq\"]:","+                state[\"last_seq\"] = seq","+            if day > state[\"last_day\"]:","+                state[\"last_day\"] = day","+        state[\"cutoff\"] = cutoff","+        return state[\"made\"]","+",
-      "+    def _replay_deployment(self, dep_id, as_of, cutoff, context=None):","+        state = self._new_replay_state(dep_id)","+        for day, seq, kind, payload_a, payload_b in self._dep_all_moments(dep_id):","+            if day > as_of or (cutoff is not None and seq >= cutoff):","+                continue","+            self._replay_step(state, day, kind, payload_a, payload_b)","+        return state[\"made\"]"," ",
+      "+    def _replay_deployment(self, dep_id, as_of, cutoff, context=None):","+        state = self._new_replay_state(dep_id)","+        for day, seq, kind, payload_a, payload_b in self._dep_all_moments(dep_id):","+            if day > as_of or (cutoff is not None and seq >= cutoff):","+                continue","+            self._replay_step(state, day, kind, payload_a, payload_b)","+        return state[\"made\"]"," "
     ]],
     [2412,2679,[
-      "             self._rows_cache.clear()","-        episode_context = None","         row_context = self._build_row_context(as_of, cutoff)",
+      "             self._rows_cache.clear()","-        episode_context = None","         row_context = self._build_row_context(as_of, cutoff)"
     ]],
     [2416,2682,[
       "         for dep_id in sorted(self.deployments):","-            dep_cache = self._episode_cache.setdefault(dep_id, {})","-            episodes = dep_cache.get(cutoff)","-            if episodes is None:","-                if episode_context is None:","-                    episode_context = self._build_replay_context(","-                        self.accepted_day, cutoff)","-                episodes = self._replay_deployment(","-                    dep_id, self.accepted_day, cutoff, episode_context)","-                dep_cache[cutoff] = episodes",
-      "+            if cutoff is None:","+                episodes = self._current_episodes(dep_id)","+            else:","+                episodes = self._cutoff_episodes_for(dep_id, cutoff)","             for record in episodes:",
-    ]],
-  ],
+      "+            if cutoff is None:","+                episodes = self._current_episodes(dep_id)","+            else:","+                episodes = self._cutoff_episodes_for(dep_id, cutoff)","             for record in episodes:"
+    ]]
+  ]
 },
 "a4c73b59ebaa9ddfe81118689b6536bc481c65c0":{
   "factory/ledger-4.md":[
     [31,31,[
       " - Evaluator FAIL on 261871d4 at 06:26:56Z: `Failed: latency` — over 1 s at max volume (POST /plans 1063.26 ms, GET /exposures 1047.83-1300.56 ms; p99 23.49 ms, max 1300.56 ms, budget 1000 ms). `next` = FIX:261871d4 rejected or failed; fix round 1; optimization box open. `FIX sent for 261871d44e22e28b680ed5320302a2fd9817de74` to Builder (owner: Builder, service latency gate, not objective-only). — fix round 1 opened.","+- Builder BUILD 3c8e37e8a14e53281e24ef2a189d2d416feaa66c at 06:34:49Z (and reposted 06:38:39Z with fix note: FIX latency on 261871d, measured 0.608s max constrained at max volume): POLICY_SWITCH=optimized, module 526d76af unchanged, incremental exposure replay/cutoff cache; Verifier ACCEPT 3c8e37e at 06:37:55Z (`Not run: none`, D1..D14 pass). — waiting Evaluator verdict on 3c8e37e."," "," ## Current sha","-261871d44e22e28b680ed5320302a2fd9817de74","+3c8e37e8a14e53281e24ef2a189d2d416feaa66c"," "," ## Expected next record","-BUILD from Builder after FIX round 1","+PASS or FAIL from Evaluator on 3c8e37e",
-      " ",
-    ]],
-  ],
+      " "
+    ]]
+  ]
 },
 "70df6b703cc71e35845f821579eb798f983fac94":{
   "factory/ledger-4.md":[
     [32,32,[
-      " - Builder BUILD 3c8e37e8a14e53281e24ef2a189d2d416feaa66c at 06:34:49Z (and reposted 06:38:39Z with fix note: FIX latency on 261871d, measured 0.608s max constrained at max volume): POLICY_SWITCH=optimized, module 526d76af unchanged, incremental exposure replay/cutoff cache; Verifier ACCEPT 3c8e37e at 06:37:55Z (`Not run: none`, D1..D14 pass). — waiting Evaluator verdict on 3c8e37e.","+- NUDGED Evaluator at 06:55Z: `Awaited: PASS or FAIL on 3c8e37e8a14e53281e24ef2a189d2d416feaa66c` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min."," ",
-    ]],
-  ],
+      " - Builder BUILD 3c8e37e8a14e53281e24ef2a189d2d416feaa66c at 06:34:49Z (and reposted 06:38:39Z with fix note: FIX latency on 261871d, measured 0.608s max constrained at max volume): POLICY_SWITCH=optimized, module 526d76af unchanged, incremental exposure replay/cutoff cache; Verifier ACCEPT 3c8e37e at 06:37:55Z (`Not run: none`, D1..D14 pass). — waiting Evaluator verdict on 3c8e37e.","+- NUDGED Evaluator at 06:55Z: `Awaited: PASS or FAIL on 3c8e37e8a14e53281e24ef2a189d2d416feaa66c` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min."," "
+    ]]
+  ]
 },
 "037189ec9142bc00e6672ef393523651f785da67":{
   "factory/ledger-4.md":[
     [10,10,[
       " ## Requirements","-- [ ] R1: POST /advisories/{id}/amendments and /withdrawal (feed, idempotent); latest ranges/severity/withdrawn from day; withdrawn exposes nothing; amend/withdraw/flag withdrawn is 409 withdrawn; record carries amended_day, withdrawn_day (§Amendments and withdrawals) — Builder — pending","-- [ ] R2: POST /advisories/{id}/exploited optional `since` (0..day, earlier than published_day 409 before_publication; exploited_day=since else day) (§Exploits found late) — Builder — pending","-- [ ] R3: exposures by moment (day then acceptance order): runs at moment, advisory ranges/severity at moment, opened/fix_by rules; open = holds now; as_of shows each day as known now (§Exposures over time) — Builder — pending","-- [ ] R4: late scans up to 14 days behind highest accepted day, lower 409 stale_time; lower-day scan acts only until later scan; last_scan_day highest scan day (§Late scans) — Builder — pending","-- [ ] R5: `known` with `as_of` on GET /exposures and GET /summary: day from as_of to highest accepted day, else 422 after as_of; state as known at end of day known (§Reading what was known) — Builder — pending","-- [ ] R6: POST /acceptances team/ops, until>=day, 404 unknown/other-team deployment, 409 not_exposed, idempotent; accepted exposures carry accepted_until, not overdue, weight 0, rule 4 skips accepted on plan day (§Accepted risk) — Builder/Optimizer — pending","-- [ ] R7: upgrades that fail: deployment keeps what it ran; scanner reports a change only when there is one (§Upgrades that fail) — Builder — pending","-- [ ] R8: POST /_test/import accepts stage-3 export (no amendments/withdrawals/acceptances, prior responses repeated); after import scan before highest day 409 stale_time and `known` below highest day 422 (§Upgrades) — Builder — pending","-- [ ] R9: stage-1, stage-2 and stage-3 requirements continue to apply (§ stage-4 header) — Builder — pending",
       "-- [ ] R10: policy beats the stage-4 starting policy on held quarters with its own fresh seeds — Optimizer — pending","-- [ ] R11: Verifier ACCEPT on a BUILD sha — Verifier — pending","-- [ ] R12: Evaluator PASS on objective, latency and consistency gates — Evaluator — pending","+- [x] R1: POST /advisories/{id}/amendments and /withdrawal (feed, idempotent); latest ranges/severity/withdrawn from day; withdrawn exposes nothing; amend/withdraw/flag withdrawn is 409 withdrawn; record carries amended_day, withdrawn_day (§Amendments and withdrawals) — Builder — Verifier ACCEPT 3c8e37e: D1..D14 pass; shipped checks 32/32","+- [x] R2: POST /advisories/{id}/exploited optional `since` (0..day, earlier than published_day 409 before_publication; exploited_day=since else day) (§Exploits found late) — Builder — Verifier ACCEPT 3c8e37e: D1..D14 pass","+- [x] R3: exposures by moment (day then acceptance order): runs at moment, advisory ranges/severity at moment, opened/fix_by rules; open = holds now; as_of shows each day as known now (§Exposures over time) — Builder — Verifier ACCEPT 3c8e37e: D1..D14 pass","+- [x] R4: late scans up to 14 days behind highest accepted day, lower 409 stale_time; lower-day scan acts only until later scan; last_scan_day highest scan day (§Late scans) — Builder — Verifier ACCEPT 3c8e37e: D1..D14 pass","+- [x] R5: `known` with `as_of` on GET /exposures and GET /summary: day from as_of to highest accepted day, else 422 after as_of; state as known at end of day known (§Reading what was known) — Builder — Verifier ACCEPT 3c8e37e: D1..D14 pass","+- [x] R6: POST /acceptances team/ops, until>=day, 404 unknown/other-team deployment, 409 not_exposed, idempotent; accepted exposures carry accepted_until, not overdue, weight 0, rule 4 skips accepted on plan day (§Accepted risk) — Builder/Optimizer — Verifier ACCEPT 3c8e37e: D1..D14 pass","+- [x] R7: upgrades that fail: deployment keeps what it ran; scanner reports a change only when there is one (§Upgrades that fail) — Builder — Verifier ACCEPT 3c8e37e: D1..D14 pass",
-      "+- [x] R8: POST /_test/import accepts stage-3 export (no amendments/withdrawals/acceptances, prior responses repeated); after import scan before highest day 409 stale_time and `known` below highest day 422 (§Upgrades) — Builder — Verifier ACCEPT 3c8e37e: check_stage4.py --stage3-export 7/7; import 0.41s","+- [x] R9: stage-1, stage-2 and stage-3 requirements continue to apply (§ stage-4 header) — Builder — Verifier ACCEPT 3c8e37e: shipped checks 32/32 (stage 1 8/8, stage 2 12/12, stage 3 6/6, stage 4 6/6); restart and dashboard checks passed","+- [x] R10: policy beats the stage-4 starting policy on held quarters with its own fresh seeds — Optimizer — Evaluator PASS 3c8e37e: standard +59.709%, shared +65.4798%, staggered +70.6431%, interrupted +66.3515%, standard_max +55.8826% mean change, 0 worse on all; audit clean","+- [x] R11: Verifier ACCEPT on a BUILD sha — Verifier — ACCEPT 3c8e37e at 06:37:55Z, `Not run: none`","+- [x] R12: Evaluator PASS on objective, latency and consistency gates — Evaluator — PASS 3c8e37e at 07:07:51Z: latency p50 0.73 ms / p99 22.41 ms / max 443.38 ms (budget 1000 ms), audit clean (17 quarters), differential match"," ",
+      "+- [x] R8: POST /_test/import accepts stage-3 export (no amendments/withdrawals/acceptances, prior responses repeated); after import scan before highest day 409 stale_time and `known` below highest day 422 (§Upgrades) — Builder — Verifier ACCEPT 3c8e37e: check_stage4.py --stage3-export 7/7; import 0.41s","+- [x] R9: stage-1, stage-2 and stage-3 requirements continue to apply (§ stage-4 header) — Builder — Verifier ACCEPT 3c8e37e: shipped checks 32/32 (stage 1 8/8, stage 2 12/12, stage 3 6/6, stage 4 6/6); restart and dashboard checks passed","+- [x] R10: policy beats the stage-4 starting policy on held quarters with its own fresh seeds — Optimizer — Evaluator PASS 3c8e37e: standard +59.709%, shared +65.4798%, staggered +70.6431%, interrupted +66.3515%, standard_max +55.8826% mean change, 0 worse on all; audit clean","+- [x] R11: Verifier ACCEPT on a BUILD sha — Verifier — ACCEPT 3c8e37e at 06:37:55Z, `Not run: none`","+- [x] R12: Evaluator PASS on objective, latency and consistency gates — Evaluator — PASS 3c8e37e at 07:07:51Z: latency p50 0.73 ms / p99 22.41 ms / max 443.38 ms (budget 1000 ms), audit clean (17 quarters), differential match"," "
     ]],
     [33,33,[
-      " - NUDGED Evaluator at 06:55Z: `Awaited: PASS or FAIL on 3c8e37e8a14e53281e24ef2a189d2d416feaa66c` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min.","+- Evaluator PASS on 3c8e37e at 07:07:51Z. `next` = CLOSE:3c8e37e ACCEPT and PASS on the latest BUILD. Tree clean; `git diff --quiet cf1e5c0 HEAD -- stage-1/` exit 0; `git diff --quiet 6f5f50bb HEAD -- stage-2/` exit 0; `git diff --quiet bbf571d1 HEAD -- stage-3/` exit 0; `git diff --quiet 3c8e37e HEAD -- stage-4/` exit 0. — closed stage 4."," ",
+      " - NUDGED Evaluator at 06:55Z: `Awaited: PASS or FAIL on 3c8e37e8a14e53281e24ef2a189d2d416feaa66c` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min.","+- Evaluator PASS on 3c8e37e at 07:07:51Z. `next` = CLOSE:3c8e37e ACCEPT and PASS on the latest BUILD. Tree clean; `git diff --quiet cf1e5c0 HEAD -- stage-1/` exit 0; `git diff --quiet 6f5f50bb HEAD -- stage-2/` exit 0; `git diff --quiet bbf571d1 HEAD -- stage-3/` exit 0; `git diff --quiet 3c8e37e HEAD -- stage-4/` exit 0. — closed stage 4."," "
     ]],
     [38,39,[
-      " ## Expected next record","-PASS or FAIL from Evaluator on 3c8e37e","+none (last stage closed)"," ",
+      " ## Expected next record","-PASS or FAIL from Evaluator on 3c8e37e","+none (last stage closed)"," "
     ]],
     [44,45,[
-      " ## Outcome","-open","+closed",
-    ]],
-  ],
+      " ## Outcome","-open","+closed"
+    ]]
+  ]
 },
 "717e3817d3d388fd233c8efa9085570426a6c371":{
   "factory/ledger-4.md":[
     [33,33,[
-      " - NUDGED Evaluator at 06:55Z: `Awaited: PASS or FAIL on 3c8e37e8a14e53281e24ef2a189d2d416feaa66c` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min.","-- Evaluator PASS on 3c8e37e at 07:07:51Z. `next` = CLOSE:3c8e37e ACCEPT and PASS on the latest BUILD. Tree clean; `git diff --quiet cf1e5c0 HEAD -- stage-1/` exit 0; `git diff --quiet 6f5f50bb HEAD -- stage-2/` exit 0; `git diff --quiet bbf571d1 HEAD -- stage-3/` exit 0; `git diff --quiet 3c8e37e HEAD -- stage-4/` exit 0. — closed stage 4.","+- Evaluator PASS on 3c8e37e at 07:07:51Z. `next` = CLOSE:3c8e37e ACCEPT and PASS on the latest BUILD. Tree clean; `git diff --quiet cf1e5c0 HEAD -- stage-1/` exit 0; `git diff --quiet 6f5f50bb HEAD -- stage-2/` exit 0; `git diff --quiet bbf571d1 HEAD -- stage-3/` exit 0; `git diff --quiet 3c8e37e HEAD -- stage-4/` exit 0. — closed stage 4 on 3c8e37e with `Outcome: closed` (Stage 1..4: closed) at 07:09:16Z; `next` = NEXT_STAGE; ledger Outcome set to `all stages closed`."," ",
+      " - NUDGED Evaluator at 06:55Z: `Awaited: PASS or FAIL on 3c8e37e8a14e53281e24ef2a189d2d416feaa66c` — `next` = NUDGE:Evaluator, no record from Evaluator for over 15 min.","-- Evaluator PASS on 3c8e37e at 07:07:51Z. `next` = CLOSE:3c8e37e ACCEPT and PASS on the latest BUILD. Tree clean; `git diff --quiet cf1e5c0 HEAD -- stage-1/` exit 0; `git diff --quiet 6f5f50bb HEAD -- stage-2/` exit 0; `git diff --quiet bbf571d1 HEAD -- stage-3/` exit 0; `git diff --quiet 3c8e37e HEAD -- stage-4/` exit 0. — closed stage 4.","+- Evaluator PASS on 3c8e37e at 07:07:51Z. `next` = CLOSE:3c8e37e ACCEPT and PASS on the latest BUILD. Tree clean; `git diff --quiet cf1e5c0 HEAD -- stage-1/` exit 0; `git diff --quiet 6f5f50bb HEAD -- stage-2/` exit 0; `git diff --quiet bbf571d1 HEAD -- stage-3/` exit 0; `git diff --quiet 3c8e37e HEAD -- stage-4/` exit 0. — closed stage 4 on 3c8e37e with `Outcome: closed` (Stage 1..4: closed) at 07:09:16Z; `next` = NEXT_STAGE; ledger Outcome set to `all stages closed`."," "
     ]],
     [45,45,[
-      " ## Outcome","-closed","+all stages closed",
-    ]],
-  ],
-},
-};
+      " ## Outcome","-closed","+all stages closed"
+    ]]
+  ]
+}
+}/*TRACE_HUNKS_END*/;
