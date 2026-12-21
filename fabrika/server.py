@@ -39,10 +39,11 @@ def current(key='ata',rev=None,views=None):
 class Handler(BaseHTTPRequestHandler):
     server_version='Fabrika'
     def log_message(self,*args):pass
-    def out(self,code,data=b'',mime='application/json',zip_=False):
+    def out(self,code,data=b'',mime='application/json',zip_=False,*,immutable=False,download=False):
         self.send_response(code)
         self.send_header('Content-Type',mime+'; charset=utf-8')
-        self.send_header('Cache-Control','no-store')
+        self.send_header('Cache-Control','public, max-age=31536000, immutable' if immutable else 'no-store')
+        if download:self.send_header('Content-Disposition','attachment; filename="Fabrika.html"')
         self.send_header('X-Content-Type-Options','nosniff')
         self.send_header('Referrer-Policy','no-referrer')
         self.send_header('X-Robots-Tag','noindex, nofollow')
@@ -65,6 +66,16 @@ class Handler(BaseHTTPRequestHandler):
             html,packed,rev=page
             z='gzip' in self.headers.get('Accept-Encoding','')
             return self.out(200,packed if z else html,'text/html',z)
+        diff=re.fullmatch(r'/diff/([0-9a-f]{64})\.json',p)
+        if diff:
+            try:body=(HOME/'www/diffs'/(diff[1]+'.json')).read_bytes()
+            except FileNotFoundError:return self.out(404)
+            return self.out(200,body,immutable=True)
+        archive=re.fullmatch(r'/offline/([0-9a-f]{40})\.html',p)
+        if archive:
+            try:body=(HOME/'www/offline'/(archive[1]+'.html')).read_bytes()
+            except FileNotFoundError:return self.out(404)
+            return self.out(200,body,'text/html',download=True)
         if p=='/revision':
             views=versions()
             return self.out(200,enc({'build':current(views=views)[2],'views':views,'tasks':json.loads((HOME/'tasks.json').read_bytes())}))
