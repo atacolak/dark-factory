@@ -314,7 +314,7 @@ function ledgerJobs(c){
 function workBoard(c){
   const current=ledgerJobs(c);
   if(!current.length)return '';
-  return `<div id="ledger" data-pin="jobs-${c.s}">${current.map(j=>ledgerRow(j)).join('')}</div>`+liveLedger(c);
+  return `<div id="ledger" data-pin="jobs-${c.s}">${current.map(j=>ledgerRow(j)).join('')}</div>`;
 }
 // A time seeks the replay. The row itself opens its source in place.
 function stationHistory(r,mine){
@@ -378,7 +378,7 @@ function inspectWork(e,seat){
   const hero=(title,why='')=>`<h3>${esc(title)}</h3>${why?`<p>${esc(why)}</p>`:''}`;
   const lastReply=mine.filter(a=>a.k!=='COMMIT').at(-1);
   const final=known(c.close);
-  let body='',tail='',post=latest;
+  let body='',book='',tail='',post=latest;
   if(!focus&&e.k==='END'){
     body=hero('All four stages closed','Each final build passed both checks.');
     body+=cycles.map(x=>line('Stage '+x.s,button(x.close,x.close.h))).join('');
@@ -390,7 +390,7 @@ function inspectWork(e,seat){
     const inReturn=c.jobs.find(j=>j.end===e&&!received(e));
 
     if(final)body=hero('Stage '+c.s+' closed','Both checks cleared the same build.');
-    else if(!known(c.open))body=hero('Preparing stage '+c.s);
+    else if(!known(c.open))body=hero(e.book?'Opening the stage ledger':'Preparing assignments for four stations');
     else if(waiting.length)body=hero(waiting.length===4&&e.k==='OPEN'?'Four jobs in parallel':waiting.length+' contract'+(waiting.length===1?'':'s')+' pending');
     else if(inReturn)body=hero(actor(e)+' reply in transit');
     else if(e.k==='CONTRACT')body=hero('All contracts received');
@@ -401,6 +401,7 @@ function inspectWork(e,seat){
     else body=hero(labels[0][0]);
     if(v&&!waiting.length)body+=line('Current build',address(v.e));
     body+=workBoard(c);
+    if(known(c.open))book=liveLedger(c);
     post=known(c.open)?c.open:null;
   }else if(awaiting.length&&!(r===4&&e.r===4&&['PASS','FAIL'].includes(e.k))){
     const j=awaiting[0],a=operation(j);
@@ -440,7 +441,7 @@ function inspectWork(e,seat){
     const explanation=r===4?'Each plan is scored by the loss it leaves over the quarter. A single request over 1,000 ms fails the build.':
       'The build must satisfy every requirement, even when the policy changes.';
     body=hero(r===4?'Scoring rules sent':'Checks sent',explanation)+line('Next','First build from Builder');
-  }else body=hero(labels[r][0],roles[r].desc);
+  }else body=hero(final?'Stage complete':'Waiting for an assignment');
   const git=mine.filter(x=>x.files).at(-1);
   if(git&&r!==0&&(!awaiting.length||git.i>=awaiting[0].start.i)&&(r!==1||!v||git.h===v.e.h||e===git)){
     const patched=git.files.filter(f=>traceHunks[git.full]?.[f[2]]);
@@ -456,8 +457,8 @@ function inspectWork(e,seat){
   const back=focus?'<button class="link dismissSheet" title="All stations" aria-label="All stations" data-action="follow">×</button>':`<button class="link" data-seat="${r}">Inspect ↗</button>`;
   return `<div class="traceStation sheet" data-event="${idx}" data-pin="sheet-${r}">
     <div class="row"><h2><span>${two(r+1)}</span>${actorName}</h2>${back}</div>
-    <div class="paperBody">${body}</div>
-    ${letter||tail?`<div class="sheetActions">${letter}${tail}</div>`:''}
+    <div class="paperBody"><p class="rolePurpose">${esc(roles[r].desc)}</p>${body}</div>
+    ${book||letter||tail?`<div class="sheetActions">${book}${letter}${tail}</div>`:''}
     ${activity(r)}
     ${stationHistory(r,mine)}
   </div>`;

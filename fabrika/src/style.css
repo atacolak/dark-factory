@@ -841,7 +841,10 @@ body.split{background:var(--fog)}
 :is(#requirements,#evidence,.pastEntry,.chapter,#rawPost)>summary::-webkit-details-marker{display:none}
 #detail :is(#requirements,#evidence,.pastEntry)>summary::after,.chapter>summary::after,#rawPost summary::after{content:'+';font:15px var(--mono);color:var(--sub);margin-left:2px}
 #detail :is(#requirements,#evidence,.pastEntry)[open]>summary::after,.chapter[open]>summary::after,#rawPost[open] summary::after{content:'−'}
-#detail #requirements{margin-top:7px;border-top:1px solid var(--rim)}
+#detail .sheet .sheetActions:has(#requirements){margin:6px 0 0;border-top:1px solid var(--rim);gap:0 16px}
+#detail #requirements{flex:1 1 172px;min-width:0}
+#detail #requirements>summary{gap:6px;min-height:34px;padding-block:6px}
+#detail .sheetActions:has(#requirements) .ref{font-size:13px}
 #detail :is(#requirements,#evidence,.pastEntry)>summary span:last-child{margin-left:auto;font:12px/1.3 var(--mono);color:var(--sub)}
 #detail #evidence{margin-top:8px}
 #detail .ruleCheck{padding:6px 0;display:flex;align-items:start;gap:8px;font-size:13px}
@@ -1035,7 +1038,7 @@ body.split{background:var(--fog)}
   #detail .sheet :is(#evidence,#requirements)>summary{padding-block:8px}
   #detail .sheet .row:first-child{padding-bottom:7px}
   #detail .sheet .ledgerRow,#detail .sheet .ledgerRow.wip{min-height:33px;padding-block:4px}
-  #app:has(#review:not([hidden])) #packagePreview[hidden]+#stationSheet #activity:not([hidden]){padding-block:6px 3px;margin-top:2px;min-height:123px}
+  #app:has(#review:not([hidden])) #packagePreview[hidden]+#stationSheet #activity:not([hidden]){padding-block:6px 3px;margin-top:2px;min-height:96px}
   #detail .sheet .reading{margin:4px 0}
   #detail .sheet .reading .big{font-size:42px}
   #detail .sheet .paperBody{padding-top:7px}
@@ -1135,7 +1138,8 @@ body.split{background:var(--fog)}
 #detail #evidence:not([open])>summary .eventBack,
 #detail #evidence>summary::after,#detail #evidence .pastEntry>summary::after{display:none}
 #detail .sheet:has(>#evidence[open])>:is(.paperBody,.sheetActions,#activity),
-#detail .sheet:has(#requirements[open])>:is(.sheetActions,#activity){display:none!important}
+#detail .sheet:has(#requirements[open])>#activity,
+#detail .sheetActions:has(#requirements[open])>button{display:none!important}
 #detail #evidence[open]>summary{padding:12px 0;display:flex;justify-content:space-between;border-bottom:1px solid var(--ink)}
 #detail #evidence>summary .eventCount{font:13px Sans;color:var(--sub)}
 #detail #evidence>summary:hover .eventCount{color:var(--ink)}
@@ -1157,9 +1161,6 @@ body.split{background:var(--fog)}
 #detail #inspectorBack:not([hidden])~#stationSheet .sheet{container-type:inline-size}
 #detail #inspectorBack:not([hidden])~#stationSheet .sheet>.row:first-child h2{padding-left:31px;font-size:clamp(22px,8cqi,36px)}
 #detail #inspectorBack:not([hidden])~#packagePreview .taskRoute{padding-left:31px}
-@media(min-width:801px) and (max-height:740px){
-  #app:has(#review:not([hidden])) #packagePreview[hidden]+#stationSheet #activity:not([hidden]){min-height:96px}
-}
 #detail:has(#taskMessage) #inspectorBack,#detail:has(.traceVersion) #inspectorBack{display:none}
 #detail .letterTop [data-dismiss]{padding:1px 5px 1px 0}
 #detail #taskMessage .letterTop b{font-size:16px}
@@ -1180,3 +1181,56 @@ body.split{background:var(--fog)}
 #tracks .loopBed{filter:drop-shadow(0 1.5px 0 var(--rim)) drop-shadow(0 1px 0 var(--ink))}
 #tracks .loopBed [stroke-dasharray]{stroke:color-mix(in srgb,var(--ink) 12%,var(--paper))}
 #tracks .loopBed [stroke="var(--shade)"]{stroke:var(--rim)}
+/* The stage objective stays with the floor while the event strip changes. */
+#app:not(.clean) #art .plate-top #scene{font-size:clamp(22px,1.95vw,34px);text-wrap:balance}
+#art .plate-top #goal{font:14px/1.35 Sans;color:var(--sub);margin:4px 0 0;min-height:0;text-wrap:pretty}
+#art .plate-top{min-height:0}
+@media(min-width:801px){
+  #app:not(.clean) #art[data-mode=floor]:not(.editing){padding-top:0;grid-template-rows:minmax(0,1fr) auto;container-type:size}
+  #app:not(.clean) #art:not(.editing) :is(.plate-top,.drawing){grid-area:1/1;margin:0}
+  #app:not(.clean) #art:not(.editing) .plate-top{
+    align-self:start;justify-self:start;pointer-events:none;z-index:1;
+    width:min(42cqw,440px);padding:14px 0 6px;
+    text-shadow:0 0 6px var(--paper),0 0 3px var(--paper),0 0 2px var(--paper)
+  }
+  #app:not(.clean) #art:not(.editing) .drawing .camera{top:auto;bottom:10px;transform:none}
+  #app:not(.clean) #art:not(.editing) .drawing .camera button{height:clamp(21px,calc((100cqh - 152px)/11),34px)}
+  @container(max-aspect-ratio:6/5) and (max-width:820px){
+    #app:not(.clean) #art:not(.editing) .plate-top{width:min(93cqw,480px)}
+  }
+  @container(max-width:790px){
+    #app:not(.clean) #art:not(.editing) .drawing #factory{margin-left:26px;width:calc(100% - 26px);overflow:visible}
+    #app:not(.clean) #art .plate-top #goal{font-size:13px}
+  }
+  @container(max-height:382px){
+    #app:not(.clean) #art:not(.editing) .drawing .camera{grid-template-columns:repeat(2,1fr)}
+    #camZoom{grid-column:1/-1}
+  }
+}
+@media(max-width:800px){
+  body:not(.embedded) #app:not(.clean) #art[data-mode=floor]:not(.editing){grid-template-rows:auto auto;padding-top:0}
+  body:not(.embedded) #app:not(.clean) #art:not(.editing) :is(.plate-top,.drawing){grid-area:1/1;margin:0}
+  body:not(.embedded) #app:not(.clean) #art:not(.editing) .plate-top{align-self:start;z-index:1;padding-top:9px;pointer-events:none}
+  body:not(.embedded) #app:not(.clean) #art:not(.editing) .drawing{height:calc(52vw + 116px);padding-top:73px}
+  body:not(.embedded) #app:not(.clean) #art:not(.editing) #factory{overflow:visible}
+  #app:not(.clean) #art .plate-top #scene{font-size:clamp(19px,4.5vw,24px)}
+  #art .plate-top #goal{font-size:13px}
+}
+#art .shipping #storyNotice:not([hidden]){margin:0;min-width:0}
+#art .shipping #storyNotice button.openNotice{display:flex}
+.shipping:has(#storyNotice:not([hidden])) #sequence:not(:has([data-action=follow])),
+.shipping:has(#storyNotice:not([hidden])) #sequence:has([data-action=follow])~#waiting{display:none}
+.shipping:has(#cargoHint:not([hidden])) #storyNotice{visibility:hidden}
+#detail .sheet .paperBody>p.rolePurpose{font:14px/1.35 Sans;color:var(--sub);margin:0 0 14px;text-wrap:pretty}
+#detail .sheet .paperBody{padding-top:10px}
+#activity .feedWait{font:14px/1.4 Sans;color:var(--sub);margin:5px 0}
+#activity .feedStream:not(:empty)+.feedWait{display:none}
+@media(min-width:801px) and (max-height:850px){
+  #detail .sheet .paperBody{padding-top:6px}
+  #detail .sheet .paperBody>p.rolePurpose{font-size:13px;margin-bottom:7px}
+  #detail .sheet .ledgerRow,#detail .sheet .ledgerRow.wip{min-height:29px;padding-block:3px}
+  #detail .sheet .sheetActions{margin:1px 0}
+}
+@media(max-width:420px){
+  body:not(.embedded) #app:not(.clean) #art:not(.editing) .drawing{height:calc(52vw + 141px);padding-top:98px}
+}

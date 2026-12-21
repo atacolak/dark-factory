@@ -1,9 +1,10 @@
 // The public record has tool boundaries, posts and Git commits, not a
 // keystroke stream. Surface each only when its own timestamp is reached.
 function activity(r){
-  return `<section id="activity" data-role="${r}" data-pin="activity-${r}" hidden>
+  return `<section id="activity" data-role="${r}" data-pin="activity-${r}">
     <div><b>${roles[r].name} activity</b><button class="resumeFeed" hidden>Latest ↓</button></div>
     <div class="feedStream" tabindex="0" role="region" aria-label="Recorded activity"></div>
+    <p class="feedWait">Waiting for the first recorded action.</p>
   </section>`;
 }
 
@@ -157,7 +158,6 @@ function refreshActivity(){
   }
   if(f.index===idx&&now>=f.time&&now<f.next){
     if(attach){
-      area.hidden=!f.stream.childElementCount;
       f.stream.scrollTop=f.follow?f.stream.scrollHeight:f.scroll;
     }
     return;
@@ -178,8 +178,10 @@ function refreshActivity(){
     visible.push(item);
   }
   const stream=f.stream,groups=groupedFeed(visible);
-  area.hidden=!groups.length;
-  if(!groups.length){stream.replaceChildren();return}
+  if(!groups.length){
+    f.count=0;f.follow=true;f.latest.hidden=true;
+    stream.replaceChildren();return;
+  }
   const appended=visible.length>(f.count||0);
   f.count=visible.length;
   // Reconcile in place. Preserve disclosures and keyboard focus on older rows.

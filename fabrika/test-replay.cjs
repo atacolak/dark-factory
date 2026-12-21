@@ -43,6 +43,16 @@ async function test() {
     assert.equal(await page.evaluate(()=>planName),'split');
     assert.equal(await page.locator('#stageinfo, .plate-top > div > small').count(),0);
     await page.evaluate(()=>go(2,4));
+    for(const role of [0,1,2,3,4]){
+      await page.click('.machine[data-seat="'+role+'"] .unit');
+      assert(await page.evaluate(r=>{
+        const purpose=document.querySelector('.rolePurpose'),task=document.querySelector('.paperBody h3');
+        const feed=$('activity');
+        return seat===r&&purpose.innerText.trim()===roles[r].desc&&task.innerText.trim()&&+feed.dataset.role===r&&
+          purpose.getBoundingClientRect().bottom<=task.getBoundingClientRect().top&&
+          task.getBoundingClientRect().bottom<=feed.getBoundingClientRect().top;
+      },role));
+    }
     await page.click('#evidence > summary');
     assert.match(await page.innerText('#evidence .pastEntry'),/From Conductor/);
     await page.click('#evidence > summary');
@@ -79,11 +89,14 @@ async function test() {
     assert.match(await page.innerText('#activity'),/Conductor activity/);
     assert.deepEqual(await page.evaluate(()=>[callTimes.flat().length,callTimes.flat().filter(c=>c[2]).length]),[1794,1793]);
     await page.evaluate(()=>{go(2,1);seek(7551)});
-    assert.equal(await page.isVisible('#activity'),false);
+    assert(await page.isVisible('#activity .feedWait'));
+    assert.equal(await page.locator('.feedStream > *').count(),0);
     await page.evaluate(()=>seek(7554));
     assert.match(await page.innerText('#activity'),/02:05:52/);
+    assert.equal(await page.isVisible('#activity .feedWait'),false);
     await page.evaluate(()=>seek(7551));
-    assert.equal(await page.isVisible('#activity'),false);
+    assert(await page.isVisible('#activity .feedWait'));
+    assert.equal(await page.locator('.feedStream > *').count(),0);
     const checks=await page.evaluate(()=>{
       for(const c of cycles)for(const j of c.jobs){
         const a=operation(j);
@@ -93,7 +106,8 @@ async function test() {
       let previews=0;
       for(const e of log){
         go(e.i);
-        if(!$('scene').textContent)throw Error('Missing title at '+e.i);
+        if(!$('scene').textContent||$('goal').hidden||$('goal').textContent!==stages[e.s-1].desc)
+          throw Error('Missing stage objective at '+e.i);
         if(all('#ports .port').length!==2*transfers.length)throw Error('Missing port at '+e.i);
         for(const [i,t] of transfers.entries()){
           cargoPanel(i);
@@ -149,6 +163,10 @@ async function test() {
     assert.equal(deliveries,4);
     // Return to the same time from another station. Check the ledger against the archive.
     await page.evaluate(()=>{go(3,0);seek(7607)});
+    await page.click('#requirements > summary');
+    assert(await page.isVisible('#requirements .criterion'));
+    await page.click('#requirements > summary');
+    assert(await page.isVisible('#activity'));
     await page.click('#ledger [data-seat="4"]');
     // A visible Back action and the annotation bar must not push the latest activity under the clock.
     const wasHidden=await page.evaluate(()=>{const x=$('review');const prev=x.hidden;x.hidden=false;return prev});

@@ -263,10 +263,10 @@ function captionLayout(svg,machines){
   const scale=Math.min(w/width,h/height);
   const padX=(width-w/scale)/2,padY=(height-h/scale)/2;
   const bounds=[x+padX+5/scale,y+padY+4/scale,x+width-padX-5/scale,y+height-padY-4/scale];
-  const controls=document.querySelector('.drawing .camera');
-  const occupied=[];
-  if(controls){
-    const bb=controls.getBoundingClientRect(),frame=svg.getBoundingClientRect();
+  const occupied=[],frame=svg.getBoundingClientRect();
+  for(const el of document.querySelectorAll('#art .camera,#art .plate-top')){
+    const bb=el.getBoundingClientRect();
+    if(bb.bottom<=frame.top||bb.top>=frame.bottom)continue;
     occupied.push([x+padX+(bb.left-frame.left-5)/scale,y+padY+(bb.top-frame.top-4)/scale,
       x+padX+(bb.right-frame.left+5)/scale,y+padY+(bb.bottom-frame.top+4)/scale]);
   }
@@ -306,7 +306,7 @@ function captionLayout(svg,machines){
 function alignFloor(){
   const svg=$('factory');if(!svg||!centers||!labels.length||mode!=='floor')return;
   watchFloor();
-  const key=[svg.getAttribute('viewBox'),exploded,svg.floorSize].join('/');
+  const key=[svg.getAttribute('viewBox'),exploded,svg.floorSize,log[idx].s].join('/');
   if(key!==svg.labelKey){
     svg.plants=[...svg.querySelectorAll('.machine')];
     svg.arrangement=captionLayout(svg,svg.plants);

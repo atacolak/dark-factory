@@ -66,7 +66,7 @@ function explanation(e){
   }
 }
 function bars(){
-  const stagesHTML=stages.map((s,i)=>`<button data-stage="${i+1}" data-pin="stage-${i+1}"><code>Stage ${i+1}</code><span>${cycleNames[i]}</span><small></small></button>`).join('');
+  const stagesHTML=stages.map((s,i)=>`<button data-stage="${i+1}" data-pin="stage-${i+1}" title="${esc(s.desc)}"><code>Stage ${i+1}</code><span>${cycleNames[i]}</span><small></small></button>`).join('');
   $('stagebar').innerHTML=stagesHTML;
   $('laneNames').innerHTML=roles.map((r,i)=>`<button data-seat="${i}" aria-label="Inspect ${r.name}">${r.name}</button>`).join('');
   $('time').min=first;$('time').max=last;
@@ -80,11 +80,11 @@ function bars(){
     <button id="showFailure" style="left:${pos(failureEvent.time)}%" aria-label="Inspect failed load test at ${failureEvent.t}" title="Failed load test · ${failureEvent.t} UTC">FAIL</button>`;
 }
 function floor(){
-  return `<div class="plate-top"><div><h1 id="scene"></h1><div id="goal"></div><div id="storyNotice" role="status" aria-live="polite" hidden></div></div>
+  return `<div class="plate-top"><div><h1 id="scene"></h1><div id="goal"></div></div>
   </div>
     <div class="drawing">${drawFloor()}${cameraTools()}</div>
     ${planPanel()}
-    <div class="shipping" data-pin="handoff"><div id="sequence"></div><div id="waiting"></div></div>`;
+    <div class="shipping" data-pin="handoff"><div id="sequence"></div><div id="storyNotice" role="status" aria-live="polite" hidden></div><div id="waiting"></div></div>`;
 }
 function overview(){
   return `<div id="diagram" data-pin="brief">

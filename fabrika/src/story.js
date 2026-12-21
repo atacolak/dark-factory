@@ -1,46 +1,16 @@
 function startPlaying(replay){
   return (!location.hash||['repair','run','resume'].includes(replay))&&!embedded&&motionOK()&&!options.has('agents');
 }
-function headline(e){
-  if(policyGate()&&!known(cycle().handoff))return 'Waiting for the optimized policy';
-  const current=currentBuild();
-  return {
-    OPEN:'Conductor assigns the work',
-    CONTRACT:actor(e)+' sets its terms',HANDOFF:'Optimizer sends the policy',
-    BUILD:e.i===current?.e.i?'One build, two checks':'Builder adds the repair note',
-    ACCEPT:'Spec passed. Load test pending.',
-    FAIL:'Load test exceeds 1 second',FIX:'Conductor sends it back',
-    PASS:e.h===stages[e.s-1].sha?'Both checks passed':current?.e.h!==e.h?'Earlier build passed':'Waiting for the new policy',
-    CLOSE:'Stage '+e.s+' sealed',END:'Four stages delivered',
-    NUDGED:'Conductor requests an update',
-    COMMIT:e.book?'Conductor updates the ledger':e.r===0?'The next stage inherits the code':e.h==='3c8e37e8'?'Builder commits the repair':actor(e)+' commits changes'
-  }[e.k];
-}
-// Run 08 starts with a dispatch, a ledger commit and the first assignment.
-// The commit and OPEN share a timestamp, so follow record order, not the clock.
-function openingBrief(e){
-  const goal=$('goal');
-  const brief={
-    DISPATCH:'Build a service to pick upgrades for today’s limited maintenance slots.',
-    COMMIT:'<b>Conductor</b> opens the ledger for the daily patch plan.',
-    OPEN:'Maintenance time is limited. Conductor sends the same brief to four stations.'
-  }[e.k];
-  const copy=brief;
-  setCopy($('scene'),'Which patches cut the most risk?');
-  if(goal.innerHTML!==copy){goal.innerHTML=copy;settle(goal)}
-}
+// The goal belongs to the stage. The event strip follows the replay clock.
+const stageQuestions=[
+  'Which patches cut the most risk?',
+  'Where does the fleet need attention?',
+  'Which upgrades work together?',
+  'What changes when reports arrive late?'
+];
 function storyTitle(e){
-  if(e.i<=cycles[0].open.i)return openingBrief(e);
-  if(e.s===1&&e.k==='CONTRACT'&&actor(e)==='Evaluator'){
-    setCopy($('scene'),'Evaluator sets scoring rules');
-    if(seat===e.r)return setCopy($('goal'),'The contract defines what the planner knows, which upgrades it can choose and how to score a plan. Load testing comes later.');
-    return setCopy($('goal'),'The first reply defines how to judge a patch plan. Load testing waits for a build.');
-  }
-  setCopy($('scene'),headline(e));
-  setCopy($('goal'),['Pick the upgrades that reduce risk within today’s maintenance slots.',
-    'Group shared upgrades and show fleet status in a browser.',
-    'Resolve dependencies and reconstruct earlier exposure.',
-    'Reconcile late reports, corrections and missed upgrades.'][e.s-1]);
+  setCopy($('scene'),stageQuestions[e.s-1]);
+  setCopy($('goal'),stages[e.s-1].desc);
 }
 // Reuse the player's station selection. Each camera turn also rebuilds the
 // transfers and their SVG elements, even when the record hasn't changed.
@@ -157,7 +127,7 @@ function replayAt(i){
 }
 
 
-// A single notice in the headline's reserved space. It cannot cover the floor.
+// Keep transient events in the handoff strip, away from the map.
 let storyNoticeTimer;
 function recordNotice(e){
   const spot=$('storyNotice');if(!spot||spot.dataset.record===String(idx))return;
@@ -177,11 +147,11 @@ function recordNotice(e){
   }[e.k];
   const hide=()=>{
     if(!spot.isConnected||spot.dataset.record!==String(e.i))return;
-    spot.hidden=true;$('goal').hidden=false;
+    spot.hidden=true;
   };
   if(!copy){hide();return}
   spot.innerHTML=`<button class="openNotice" title="Inspect this event"><b>${e.k==='OPEN'?'ASSIGN':e.k}</b><span>${esc(copy)} ↗</span></button><button class="dismissNotice" aria-label="Dismiss event">×</button>`;
-  $('goal').hidden=true;spot.hidden=false;
+  spot.hidden=false;
   spot.querySelector('.dismissNotice').onclick=hide;
   spot.querySelector('.openNotice').onclick=()=>{
     const i=transfers.findIndex(p=>p.e===e&&p.from===e.r&&(seat<0||p.from===seat||p.to===seat)&&(!p.job||p.e.k!=='CONTRACT'));
@@ -198,6 +168,6 @@ function recordNotice(e){
   if(run)storyNoticeTimer=setTimeout(()=>{
     if(!run||spot.matches(':focus-within,:hover')||!spot.isConnected||spot.dataset.record!==String(e.i))return;
     if(!motionOK())return hide();
-    spot.animate([{opacity:1},{opacity:0}],{duration:210}).onfinish=()=>{hide();settle($('goal'))};
+    spot.animate([{opacity:1},{opacity:0}],{duration:210}).onfinish=hide;
   },6000);
 }
