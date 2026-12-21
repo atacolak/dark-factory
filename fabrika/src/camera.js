@@ -1,25 +1,94 @@
-// Orthographic camera. Only the five stations and paths belong to this run.
-// The x,y drawings are in the floor's original projection. Undo that projection
-// before applying yaw and elevation. Captions stay in the screen plane.
+// The saved x/y remain the centre of the shot in the original rotated
+// floor plane. The lens moves along its viewing axis as the user zooms.
+// World heights use the old artwork's vertical units at the home pitch.
 const camera={x:515,y:281,zoom:1,yaw:0,tilt:.48};
 const home={...camera};
 const motionOK=()=>!matchMedia('(prefers-reduced-motion: reduce)').matches;
-const nearX=()=>plane(1,1)[1]>=0?1:-1;
-const nearY=()=>plane(-1,1)[1]>=0?1:-1;
-const vertical=()=>Math.sqrt((1-camera.tilt**2)/(1-.48**2));
-function plane(x,y,z=0){
+const cosHome=Math.sqrt(1-.48**2);
+const elevation=()=>Math.sqrt(1-camera.tilt**2);
+const vertical=()=>elevation()/cosHome;
+const focalLength=1940;
+const eyeDistance=()=>focalLength/camera.zoom;
+function plane(x,y){
   const a=camera.yaw*Math.PI/180,c=Math.cos(a),s=Math.sin(a);
-  return [x*c-y*s,(x*s+y*c)*camera.tilt-z*vertical()];
+  return [x*c-y*s,(x*s+y*c)*camera.tilt];
 }
-function ground([x,y]){
+function aimPoint([x,y]){
   const p=plane(x-515,(y-281)/.48);
   return [515+p[0],281+p[1]];
 }
-function cameraMatrix(){
-  const [a,b]=plane(1,0),[c,d]=plane(0,1/.48),[e,f]=ground([0,0]);
-  return `matrix(${a} ${b} ${c} ${d} ${e} ${f})`;
+function lensScale(y,z=0){
+  const depth=(y-camera.y)*elevation()/camera.tilt+z*camera.tilt/cosHome;
+  return 1/Math.max(.09,1-depth/eyeDistance());
 }
+function project([x,y],z=0){
+  const k=lensScale(y,z);
+  return [camera.x+(x-camera.x)*k,camera.y+(y-camera.y-z*vertical())*k];
+}
+function ground(world){return project(aimPoint(world))}
+// Convert pointer offsets back to the floor before orbiting, dragging,
+// editing a plan or dollying through the point under the cursor.
+function floorOffset(x,y){
+  const k=1/Math.max(.10,1+y*elevation()/(camera.tilt*eyeDistance()));
+  return [x*k,y*k];
+}
+function unproject(x,y){
+  const [u,v]=floorOffset(x-camera.x,y-camera.y);
+  return [camera.x+u,camera.y+v];
+}
+function floorTarget({x,y,yaw,tilt}){
+  const a=-yaw*Math.PI/180,cos=Math.cos(a),sin=Math.sin(a);
+  const u=x-515,v=(y-281)/tilt;
+  return [515+u*cos-v*sin,281+(u*sin+v*cos)*.48];
+}
+function toFloor(x,y){
+  [x,y]=unproject(x,y);
+  return floorTarget({x,y,yaw:camera.yaw,tilt:camera.tilt});
+}
+function cameraSide([x,y],dx,dy){
+  const [a,b]=plane(dx,dy);
+  return (camera.x-x)*a+((camera.y-y)/camera.tilt+eyeDistance()*elevation())*b/camera.tilt;
+}
+const nearX=(base=[camera.x,camera.y])=>cameraSide(base,1,1)>=0?1:-1;
+const nearY=(base=[camera.x,camera.y])=>cameraSide(base,-1,1)>=0?1:-1;
+// A local SVG group stays centred at its projected anchor. Project every
+// vertex relative to that anchor, including the height above the belt.
+function localLens(base,size=1){
+  const k=lensScale(base[1]);
+  return (a,b,h=0)=>{
+    const [u,v]=plane(a*size,b*size);
+    const f=lensScale(base[1]+v,h*size);
+    return [((base[0]-camera.x)*(f-k)+u*f)/size,((base[1]-camera.y)*(f-k)+(v-h*size*vertical())*f)/size];
+  };
+}
+function pinToFloor(point,x,y){
+  const [a,b]=aimPoint(point),[u,v]=floorOffset(x,y);
+  camera.x=a-u;camera.y=b-v;
+}
+
 const clampZoom=z=>clamp(z,.60,3.75);
+// Interpolate the aim on the table, not across two rotated screen planes.
+// Pull back between distant close-ups, with constant relative lens travel.
+function flightTo(next){
+  const from={...camera},to={...from,...next};
+  const a=floorTarget(from),b='x' in next?floorTarget(to):a;
+  const yaw=((to.yaw-from.yaw+540)%360+360)%360-180;
+  const logZoom=Math.log(clampZoom(to.zoom)/from.zoom);
+  const span=floorDistance(a,b)*Math.min(from.zoom,to.zoom)/950;
+  const arc=clamp((span-.52)*.43,0,.72);
+  return {
+    duration:Math.min(1480,490+Math.abs(yaw)*3.2+Math.abs(logZoom)*340+span*370),
+    sample(u){
+      const t=u*u*u*(10+u*(6*u-15));
+      camera.yaw=from.yaw+yaw*t;
+      camera.tilt=u===1?to.tilt:from.tilt+(to.tilt-from.tilt)*t;
+      camera.zoom=u===1?to.zoom:from.zoom*Math.exp(logZoom*t-arc*16*t*t*(1-t)*(1-t));
+      [camera.x,camera.y]=aimPoint([a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t]);
+      if(u===1&&'x' in next){camera.x=to.x;camera.y=to.y}
+      cameraBounds();
+    }
+  };
+}
 function cameraBounds(){
   const c=camera;
   c.zoom=clampZoom(c.zoom);
@@ -30,7 +99,7 @@ function cameraBounds(){
 // coordinate is only meaningful for the yaw and elevation that produced it.
 function turnCamera(yaw,tilt,pivot=toFloor(camera.x,camera.y)){
   camera.yaw=yaw;camera.tilt=tilt;cameraBounds();
-  [camera.x,camera.y]=ground(pivot);
+  [camera.x,camera.y]=aimPoint(pivot);
   cameraBounds();
 }
 function cameraState(){
@@ -53,7 +122,7 @@ function cameraBox(){
   const height=floorHeight()/zoom,width=1120/zoom;
   return [x-width/2,y-height/2-(exploded?15:0),width,height].join(' ');
 }
-const cameraKey=()=>[camera.yaw,camera.tilt,planRevision].join('-');
+const cameraKey=()=>[camera.x,camera.y,camera.zoom,camera.yaw,camera.tilt,planRevision].join('-');
 let orbitMode=true,tracking=false,tracked=-1;
 const camButtons=[
   ['in','Zoom in','+','M5 12H19M12 5V19'],
@@ -63,7 +132,7 @@ const camButtons=[
   ['follow','Follow active station','V','M3 4h5l2 3h10v12H3zM10 10l5 3-5 3z'],
   ['pan','Pan','P','M7 13V6a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-6a1.5 1.5 0 0 1 3 0v7-4a1.5 1.5 0 0 1 3 0v7q0 6-6 6h-1q-3 0-5-3l-4-6q1-2 4 1z'],
   ['orbit','Orbit','O','M16 5C10 2 0 10 4 14c4 4 16-1 17-5q1-3-2-4M9 5C5 11 11 23 16 20q3-2 1-9M10.5 11a1.5 1.5 0 1 0 3 0a1.5 1.5 0 0 0-3 0'],
-  ['focus','Focus station','F','M3 12h5m8 0h5M12 3v5m0 8v5M5 12a7 7 0 1 1 14 0a7 7 0 1 1-14 0M11 12h2'],
+  ['focus','Frame selection','F','M3 12h5m8 0h5M12 3v5m0 8v5M5 12a7 7 0 1 1 14 0a7 7 0 1 1-14 0M11 12h2'],
   ['home','Reset view','R','M3 4v6h6M3 10a9 9 0 1 1 2 8'],
   ['layout','Floor layout','L','M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'],
   ['clean','Clean view','H','M3 5h18v14H3zM8 9h8v6H8z']
@@ -90,13 +159,15 @@ function camStatus(){
 }
 function paintCamera(){
   const svg=$('factory');if(!svg)return;
-  if(svg.dataset.angle!==cameraKey()){
-    svg.outerHTML=drawFloor();showTraffic(log[idx],true);paintParcel();moveTraffic();
+  const rebuild=svg.dataset.angle!==cameraKey();
+  if(rebuild){
+    svg.outerHTML=drawFloor();showTraffic(log[idx],true);paintParcel();
   }
   if(moving)paintMove();
   $('factory').setAttribute('viewBox',cameraBox());
   $('factory').classList.toggle('near',camera.zoom>=1.45);
-  if(!run)moveTraffic();else if(!editing)alignFloor();
+  // The story hook positions new transfers, including their labels, once.
+  if(!rebuild&&!editing)alignFloor();
   $('camZoom').textContent=Math.round(camera.zoom*100)+'%';camStatus();
   hooks.render?.();
 }
@@ -109,16 +180,20 @@ function frameUnderPointer(){
 }
 function zoomAt(zoom,x,y){
   const {cx,cy,unit}=frameUnderPointer(),z=camera.zoom;
+  const ox=(x-cx)*unit,oy=(y-cy)*unit;
+  const pin=toFloor(camera.x+ox/z,camera.y+oy/z-(exploded?15:0));
   camera.zoom=clampZoom(zoom);
-  const offset=unit*(1/z-1/camera.zoom);
-  camera.x+=(x-cx)*offset;camera.y+=(y-cy)*offset;
+  pinToFloor(pin,ox/camera.zoom,oy/camera.zoom-(exploded?15:0));
   cameraBounds();
 }
 function bindCamera(){
   const art=$('art'),points=new Map();
   let drag=null,dirty=0,suppress=false,timer=0,tween=0,wheelGoal=0;
   // Frame the shot explicitly. Opening an inspector never moves the lens.
-  function compose(on){art.classList.toggle('composed',on)}
+  function compose(on){
+    art.classList.toggle('framing',motionOK());
+    art.classList.toggle('composed',on);
+  }
   const takes=new Map();
   for(let n=1;n<=3;n++){
     try{
@@ -150,22 +225,20 @@ function bindCamera(){
   }
   function easeTo(next,cursor){
     cancelAnimationFrame(tween);
-    const from={...camera},start=performance.now(),pivot='yaw' in next&&!('x' in next)?toFloor(camera.x,camera.y):null;
+    const start=performance.now(),z=camera.zoom,flight=cursor?null:flightTo(next);
     if(cursor)wheelGoal=next.zoom;
-    if('yaw' in next)next={...next,yaw:from.yaw+(next.yaw-from.yaw+540)%360-180};
     function frame(now){
-      const u=motionOK()?clamp((now-start)/(cursor?140:600),0,1):1;
-      const t=cursor?1-(1-u)**3:u*u*(3-2*u);
-      if(cursor)zoomAt(from.zoom+(next.zoom-from.zoom)*t,...cursor);
-      else for(const k in next)camera[k]=from[k]+(next[k]-from[k])*t;
-      if(pivot)turnCamera(camera.yaw,camera.tilt,pivot);
-      cameraBounds();paintCamera();
-      if(t<1)tween=requestAnimationFrame(frame);else{wheelGoal=0;keep()}
+      const u=motionOK()?clamp((now-start)/(cursor?160:flight.duration),0,1):1;
+      if(cursor)zoomAt(z+(next.zoom-z)*(1-(1-u)**3),...cursor);
+      else flight.sample(u);
+      paintCamera();
+      if(u<1)tween=requestAnimationFrame(frame);
+      else{wheelGoal=0;art.classList.remove('framing');keep()}
     }
     tween=requestAnimationFrame(frame);
   }
   function focus(i,zoom){
-    const [x,y]=ground(origins[i]);easeTo({x,y:y-36*vertical(),zoom});
+    const [x,y]=aimPoint(origins[i]);easeTo({x,y:y-[48,31,34,34,30][i]*vertical(),zoom});
   }
   hooks.follow=()=>{
     if(!tracking||mode!=='floor'||!$('factory')||drag||editing)return;
@@ -198,8 +271,8 @@ function bindCamera(){
     if(['focus','home','low','top'].includes(cmd))compose(seat>=0||!!parcel);
     if(cmd==='focus'){
       const p=parcel&&transfers.find(t=>t.visible&&t.e===parcel.e&&t.to===parcel.to);
-      if(p) easeTo({x:p.cx,y:p.cy,zoom:2.3});
-      else focus(parcel?.to??(seat>=0?seat:Math.max(0,log[idx].r)),2);
+      if(p){const [x,y]=unproject(p.cx,p.cy);easeTo({x,y,zoom:2.6})}
+      else focus(parcel?.to??(seat>=0?seat:Math.max(0,log[idx].r)),2.52);
     }
     if(cmd==='low')easeTo({...home,y:252,tilt:.36,yaw:-18,zoom:1.05});
     if(cmd==='home')easeTo(home);
@@ -315,7 +388,7 @@ function bindCamera(){
   function anchor(){
     const g=geometry(),m=$('factory').getScreenCTM();
     const point=new DOMPoint(g.x,g.y).matrixTransform(m.inverse());
-    return {...g,...frameUnderPointer(),yaw:camera.yaw,zoom:camera.zoom,scale:m.a,startX:camera.x,startY:camera.y,floor:toFloor(point.x,point.y),inverse:m.inverse()};
+    return {...g,...frameUnderPointer(),yaw:camera.yaw,zoom:camera.zoom,scale:m.a,floor:toFloor(point.x,point.y),inverse:m.inverse()};
   }
   function cancelDrag(){
     if(drag?.edit)endMove(drag.edit,false);
@@ -352,15 +425,14 @@ function bindCamera(){
       // floor under them, and twisting rotates it around that same point.
       if(!orbitMode)camera.yaw=drag.yaw+(g.angle-drag.angle)*180/Math.PI;
       camera.zoom=drag.zoom*g.d/drag.d;cameraBounds();
-      const [x,y]=ground(drag.floor),unit=drag.unit/camera.zoom;
-      camera.x=x-(g.x-drag.cx)*unit;
-      camera.y=y-(g.y-drag.cy)*unit+(exploded?15:0);
+      const unit=drag.unit/camera.zoom;
+      pinToFloor(drag.floor,(g.x-drag.cx)*unit,(g.y-drag.cy)*unit-(exploded?15:0));
     }else if(drag.rotate!==orbitMode){
       turnCamera(camera.yaw-dx*.258,camera.tilt+dy*.0026);
       art.classList.add('orbiting');
       Object.assign(drag,g);
     }else{
-      camera.x=drag.startX-dx/drag.scale;camera.y=drag.startY-dy/drag.scale;
+      pinToFloor(drag.floor,(g.x-drag.cx)/drag.scale,(g.y-drag.cy)/drag.scale-(exploded?15:0));
     }
     cameraBounds();queue();
   });

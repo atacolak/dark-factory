@@ -33,6 +33,10 @@ async function test() {
     await page.waitForFunction(()=>camera.tilt>.99);
     await page.keyboard.press('r');
     await page.waitForFunction(()=>camera.tilt===.48);
+    assert(await page.evaluate(()=>{
+      const span=y=>ground([615,y])[0]-ground([415,y])[0];
+      return span(400)>span(160)&&origins.every(p=>floorDistance(toFloor(...ground(p)),p)<.001);
+    }));
     await page.click('[data-cam=layout]');
     await page.click('[data-plan=short]');
     assert(await page.evaluate(()=>planCost({origins,bends})<planCost(originalPlan)));
@@ -87,7 +91,8 @@ async function test() {
     assert(await page.evaluate(()=>transfers.every(p=>{
       const station=$('flightDeck').stations[p.to];
       return station.timer.textContent===p.note.timer.textContent&&
-        station.bar.style.transform===p.note.bar.style.transform&&p.note.line.textContent.includes('→');
+        !p.note.querySelector('.glassMeter')&&p.note.line.textContent.includes('→')&&
+        Math.abs(parseFloat(station.bar.style.transform.slice(7))-flightFraction(p))<.001;
     })));
     await page.hover('.parcelGlass[data-cargo="1"]');
     await page.waitForSelector('.stationGlass.endpoint[data-seat="1"]');
@@ -288,6 +293,26 @@ async function test() {
       },layout);
       assert.equal(count,layout==='split'?1:3);
     }
+    // In a close shot the case crosses the physical door, including on
+    // reverse seeks. A station receives the job only when transit ends.
+    assert(await page.evaluate(()=>{
+      restore('#e=2&t=7569&v=floor&q=783,267,252,-1104,480&r=4');render();
+      const inbound=transfers.find(p=>p.to===4);
+      const arrival=inbound.arrival;
+      if(!incomingFor(4)||Math.abs(flightFraction(inbound))>=1)return false;
+      const near=ground([366,446]);
+      if(floorDistance(toFloor(...near),[366,446])>.001)return false;
+      seek(arrival+.01);
+      if(incomingFor(4)||!document.querySelector('.machine.working[data-seat="4"]'))return false;
+      seek(7600);
+      const reply=()=>transfers.find(p=>p.from===4&&p.to===0);
+      const shape=()=>[...reply().faces].map(el=>el.getAttribute('d')).join('');
+      if(shape()||document.querySelector('#ports .port path'))return false;
+      seek(7601.5);
+      const visible=shape();
+      seek(7600);if(shape())return false;
+      seek(7601.5);return visible.length>0&&visible===shape();
+    }));
     await page.evaluate(()=>{restore('#e=2&t=7565&v=floor&r=0');render()});
     const scrub=await page.locator('#time').boundingBox(),y=scrub.y+scrub.height/2;
     await page.click('#play');

@@ -25,17 +25,42 @@ function travelTimes(p){
   p.arrival=p.start+time*((paths[rank]?.length||longest)/interval);
   p.travelLength=paths[rank]?.length||longest;
 }
-// Chamfered, stackable case in the floor's own orthographic projection.
+// Chamfered, stackable case in the same perspective as the belt.
 // The lid and latch survive a reply. Its shell reflects the current record.
-function shapeParcel(p){
+// Clip in the plane of the actual door before projecting. A screen-space
+// mask makes a case float on the door when viewed from the front.
+function outsideGate(pts,[a,b,c]){
+  const out=[],side=([x,y])=>a*x+b*y+c;
+  let q=pts.at(-1),u=side(q);
+  for(const r of pts){
+    const v=side(r);
+    if((v>=0)!==(u>=0))out.push(q.map((x,i)=>x+(r[i]-x)*u/(u-v)));
+    if(v>=0)out.push(r);
+    q=r;u=v;
+  }
+  return out;
+}
+function shapeParcel(p,base,gate){
   const ink='var(--ink)',paper='var(--paper)',accent='var(--accent)';
   const warm=!p.reply||['BUILD','FAIL','FIX'].includes(p.e.k);
   const shell=warm?accent:'var(--rim)';
   const h=p.reply&&p.e.k!=='BUILD'?10.5:13;
-  const sx=nearX(),sy=nearY();
-  const point=([x,y,z])=>plane(x*sx-y*sy,x*sx+y*sy,z);
-  const face=(pts,color,stroke='none',width=.55)=>
-    `<path d="${chain(pts.map(point))}Z" fill="${color}" stroke="${stroke}" stroke-width="${width}"/>`;
+  const sx=nearX(base),sy=nearY(base),lens=localLens(base);
+  const k=lensScale(base[1]);
+  const point=([x,y,z])=>{
+    const [u,v]=lens(x*sx-y*sy,x*sx+y*sy,z);
+    return [u/k,v/k];
+  };
+  const cut=gate&&[(gate.dx+gate.dy)*sx,(gate.dy-gate.dx)*sy,gate.distance-10];
+  const polygon=pts=>{
+    const visible=cut?outsideGate(pts,cut):pts;
+    return visible.length>2?chain(visible.map(point))+'Z':'';
+  };
+  const face=(pts,color,stroke='none',width=.55)=>{
+    const d=polygon(pts);
+    if(p.faces){p.faces[part++].setAttribute('d',d);return ''}
+    return `<path d="${d}" fill="${color}" stroke="${stroke}" stroke-width="${width}"/>`;
+  };
   const ring=(r,z)=>{
     const a=r-1.15;
     return [[-a,-r,z],[a,-r,z],[r,-a,z],[r,a,z],[a,r,z],[-a,r,z],[-r,a,z],[-r,-a,z]];
@@ -46,9 +71,9 @@ function shapeParcel(p){
   }
   const label=(x,y,w,d,color)=>face([[x,y,h],[x+w,y,h],[x+w,y+d,h],[x,y+d,h]],color);
   const latch=(x,z,w,d,color)=>face([[x,6.3,z],[x+w,6.3,z],[x+w,6.3,z+d],[x,6.3,z+d]],color);
-  const model=p.node.querySelector('g[stroke]');
-  model.setAttribute('stroke-linejoin','round');
-  model.innerHTML=layer(6.6,0,2.2,ink,ink)+face(ring(6.6,2.2),'var(--shade)',ink)
+  const model=p.art||p.node.querySelector('g[stroke]');
+  let part=0;
+  const html=layer(6.6,0,2.2,ink,ink)+face(ring(6.6,2.2),'var(--shade)',ink)
     +layer(6.3,2.2,h-2.2,shell,`color-mix(in srgb,${shell} 67%,${ink})`)
     +[-4.45,4].map(x=>latch(x,2.6,.45,h-5.3,ink)).join('')
     +latch(-2.6,h/2-.95,5.2,2,'var(--shade)')+latch(-2,h/2-.55,2.9,.9,ink)
@@ -56,16 +81,19 @@ function shapeParcel(p){
     +label(-4.2,-3.1,8.4,6.2,'var(--fog)')+label(-3.55,-2.5,4.6,.55,ink)
     +[-3.5,-2.56,-1.25,-.35].map((x,i)=>label(x,-.7,i===1 ? .8 : .46,3,ink)).join('')
     +label(1.3,-.55,2.35,2.35,warm?accent:ink);
-  const shadow=p.node.querySelector('ellipse');
-  shadow.setAttribute('cy',2);shadow.setAttribute('rx',13);shadow.setAttribute('ry',11*camera.tilt);
-
+  if(!p.faces){
+    model.setAttribute('stroke-linejoin','round');model.innerHTML=html;
+    p.faces=model.children;
+    const shadow=p.node.querySelector(':scope > path');
+    p.art=model;p.shadow=shadow;p.hit=p.node.querySelector('circle');
+  }
+  p.shadow.setAttribute('d',polygon(ring(7.8,0)));
   // The lid and foot have the widest outline. Compute their extents in
   // the same projection as the faces, without forcing an SVG layout.
   const hull=[...ring(6.6,0),...ring(6.6,h)].map(point);
   const xs=hull.map(a=>a[0]),ys=hull.map(a=>a[1]);
   const l=Math.min(...xs),r=Math.max(...xs),t=Math.min(...ys),b=Math.max(...ys);
   p.crate=[(l+r)/2,(t+b)/2,(r-l)/2,(b-t)/2];
-  p.art=model;p.shadow=shadow;p.hit=p.node.querySelector('circle');
 }
 
 function setTravel(p,i){
@@ -74,14 +102,14 @@ function setTravel(p,i){
   p.reply=p.from===p.e.r&&cycle().jobs.some(j=>j.end===p.e&&j.r===p.from);
   p.copy=p.reply&&!p.job&&p.to!==0;
   p.delay=0;
-  if(pairedPlan())travelTimes(p);
+  if(pairedPlan()){travelTimes(p);p.guide=railGeometry(railEnds(p))}
   else if(p.copy)p.delay=.16+.38*routes(p.e).filter(to=>to!==0).indexOf(p.to);
   if(p.local&&pairedPlan()){
     p.node.style.display=p.belt.style.display='none';
     for(const k of [2*i,2*i+1])$('ports').children[k]?.replaceChildren();
     return;
   }
-  shapeParcel(p);
+  shapeParcel(p,aimPoint(p.points[0]));
   p.exit=railPort(p,2*i,false);
   p.entry=railPort(p,2*i+1,true);
   if(!p.entry&&!p.exit)return;
@@ -112,11 +140,10 @@ function railPort(p,k,incoming){
   const port=$('ports').children[k];
   if(!port)return; // Layout editing hides the ports.
   const points=incoming?p.points.slice().reverse():p.points;
-  const [x,y]=ground(points[0]),[u,v]=ground(points[1]);
-  const {e,f}=port.transform.baseVal.getItem(0).matrix;
-  // Projection preserves the fraction along a straight edge. Convert it
-  // to segment()'s distance along the unprojected route, once per redraw.
-  const edge=Math.hypot(e-x,f-y)/Math.hypot(u-x,v-y);
+  // Transport times depend on ground distance, not the lens. A perspective
+  // projection preserves straight lines but changes ratios along them.
+  const gate=gatePoint({points},false),[e,f]=ground(gate);
+  const edge=floorDistance(points[0],gate)/floorDistance(points[0],points[1]);
   if(!(edge>0&&edge<=1))return;
   const lengths=points.slice(1).map(([a,b],j)=>floorDistance([a,b],points[j]));
   const fraction=edge*lengths[0]/lengths.reduce((a,b)=>a+b,0);
@@ -124,11 +151,8 @@ function railPort(p,k,incoming){
   else p.railStart=fraction;
 
   if(fixedGates){
-    const dock=fixedGates[2*(incoming?p.to:p.from)+Number(incoming)];
-    const clip=dock.clip.cloneNode(true);
-    clip.id='mouth-'+k;
-    port.replaceChildren(clip);
-    return {...dock,clip,shared:true};
+    port.replaceChildren();
+    return fixedGates[2*(incoming?p.to:p.from)+Number(incoming)];
   }
   if(!p.intake)return;
   const length=floorDistance(points[0],points[1]);
@@ -152,8 +176,9 @@ function railPort(p,k,incoming){
 function mountIntake(role,port,points,length,x,y,k){
   const [[a,b],[c,d]]=points;
   const dx=(c-a)/length,dy=(d-b)/(.48*length);
-  const [ax,ay]=plane(dx,dy),near=ax>=0?19:-19,front=ay>0;
-  const pt=(s,w,z)=>plane(dx*s-dy*w,dy*s+dx*w,z);
+  const mouth=aimPoint(gatePoint({points},false)),lens=localLens(mouth);
+  const pt=(s,w,z)=>lens(dx*s-dy*w,dy*s+dx*w,z);
+  const [ax,ay]=pt(1,0,0),near=cameraSide(mouth,-dy,dx)>=0?19:-19,front=cameraSide(mouth,dx,dy)>0;
   const face=(pts,color)=>`<path d="${chain(pts)}Z" fill="${color}"/>`;
   const l=pt(10,-near,22),r=pt(10,near,22),base=pt(10,near,0);
   const wall=front?10:-19;
@@ -177,6 +202,7 @@ function mountIntake(role,port,points,length,x,y,k){
     // A raised chevron points into or out of the machine even when paused.
     const v=(a,b)=>pt(a,b,23);
     housing.insertAdjacentHTML('beforeend',`<path d="${chain([v(-6-dir*5,-9),v(-6+dir*5,0),v(-6-dir*5,9)])}" fill="none" stroke="var(--ink)" stroke-width="4"/>`);
+    return {x,y,ax,ay,dx,dy,shared:true,rollers:housing.querySelectorAll('.roller')};
   }else if(!front){
     // Behind the unit, above the platform outline.
     const [cx,cy]=centers[role];
@@ -215,13 +241,16 @@ function freight(t){
 function dockPose(p,pos){
   const incoming=p.entry&&(!p.exit||pos>=.5);
   const {clip,x,y,ax,ay}=incoming?p.entry:p.exit;
-  const loop=pairedPlan();
-  const t=incoming?clamp((pos-(loop?.955:.65))/(loop?.045:.17),0,1):0,pull=t*t*(3-2*t);
-  const [px,py]=railPosition(p,pos+(1-pos)*pull);
-  const dx=px-x,dy=py-y;
-  const slide=incoming?29*pull:(loop?22:9)*Math.max(0,1-pos/(loop?.04:.09));
-  const u=ax*slide,v=ay*slide;
-  return {clip,dx,dy,u,v,px,py,pull,ay};
+  let pull=0,u=0,v=0,t=pos;
+  if(!pairedPlan()){
+    const k=incoming?clamp((pos-.65)/.17,0,1):0;
+    pull=k*k*(3-2*k);
+    const slide=incoming?29*pull:9*Math.max(0,1-pos/.09);
+    u=ax*slide;v=ay*slide;t+=pull*(1-pos);
+  }
+  const raw=aimPoint(segment(p.points,p.railStart+(p.railEnd-p.railStart)*t));
+  const [px,py]=project(raw);
+  return {clip,dx:px-x,dy:py-y,u,v,px,py,pull,raw};
 }
 function atDock(p,at){
   // A second addressee gets a smaller copy, on its own recorded route.
@@ -231,15 +260,23 @@ function atDock(p,at){
   lightRollers(p.entry,(pos-(pairedPlan()?.89:.67))/.11);
   p.pos=pos;
   const loop=pairedPlan();
-  const {clip,dx,dy,u,v,px,py,pull,ay}=dockPose(p,pos);
+  const {clip,dx,dy,u,v,px,py,pull,raw}=dockPose(p,pos);
+  if(!p.lastPose||p.lastPose[0]!==raw[0]||p.lastPose[1]!==raw[1]){
+    const distance=Math.min(pos,1-pos)*p.travelLength;
+    const door=loop&&distance<22&&(pos>=.5?p.entry:p.exit);
+    shapeParcel(p,raw,door&&{dx:door.dx,dy:door.dy,distance});
+    p.lastPose=raw;
+  }
   const show=p.copy?clamp(pos/.04,0,1):1;
   p.slide=[u,v];p.pull=pull;
   p.node.style.pointerEvents=show?'':'none';
-  const size=pairedPlan()?1:(p.copy?.76:1);
+  const size=lensScale(raw[1])*(!pairedPlan()&&p.copy?.76:1);
   p.caseScale=size;
   p.box.setAttribute('transform',`translate(${-u},${-v}) scale(${size})`);
-  clip.setAttribute('transform',`translate(${(u-dx)/size},${(v-dy)/size})`);
-  p.box.style.clipPath=Math.hypot(dx,dy)<58?`url(#${clip.id})`:'';
+  if(clip){
+    clip.setAttribute('transform',`translate(${(u-dx)/size},${(v-dy)/size})`);
+    p.box.style.clipPath=Math.hypot(dx,dy)<58*size?`url(#${clip.id})`:'';
+  }
   p.box.style.opacity=show*clamp((1-pull)*12,0,1);
   return [px,py];
 }
@@ -293,7 +330,7 @@ function setStroke(p,m){
   if(p.to===2&&tubes.length===21){
     // Each cylinder has a barrel, four rings, head and cap.
     p.pistons=[0,1,2].map(i=>tubes.slice(i*7,i*7+7));
-    if(nearX()<0)p.pistons.reverse();
+    if(nearX(aimPoint(origins[p.to]))<0)p.pistons.reverse();
     for(const parts of p.pistons)for(const part of parts)part.classList.add('motionPiston');
   }
 }
@@ -469,7 +506,7 @@ function moveTraffic(){
     showTraffic(log[idx],true);paintParcel();storyFocus();return;
   }
   const seconds=pace==='story'?storyOffset+progress*storyTime(log[idx]):(clock-first)/speed;
-  for(const line of $('belts').children)line.style.strokeDashoffset=animate?-(seconds*23%26):0;
+  const phaseOffset=animate?seconds*23%26:0;
   if(coordinator){
     const phase=seconds/2.4%1;
     const {signal,unit}=coordinator;
@@ -487,6 +524,13 @@ function moveTraffic(){
     p.node.style.visibility=stopped?'hidden':'';
     p.node.setAttribute('tabindex',stopped?'-1':'0');
     p.belt.style.visibility=stopped?'hidden':'';
+    if(loop&&!stopped){
+      const width=p.belt.classList.contains('tracked')?10:7;
+      if(p.dash!==phaseOffset||p.width!==width){
+        p.belt.setAttribute('d',railMarks(p.guide,width,11,15,phaseOffset));
+        p.dash=phaseOffset;p.width=width;
+      }
+    }else if(!loop)p.belt.style.strokeDashoffset=-phaseOffset;
     if(!local){
       const [x,y]=p.box?atDock(p,at):railPosition(p,at);
       if(p.sibling){

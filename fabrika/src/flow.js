@@ -120,7 +120,12 @@ function trackPoints(from,to){
   const pts=[origins[a],...bends[''+a+b],origins[b]];
   return from===a?pts:pts.reverse();
 }
-const chain=pts=>'M'+pts.map(p=>p.join(',')).join('L');
+// Keep full precision in the geometry, round only the SVG output.
+function chain(pts){
+  let d='';
+  for(const [x,y] of pts)d+=(d?'L':'M')+Math.round(x*100)/100+','+Math.round(y*100)/100;
+  return d;
+}
 function beltNetwork(){
   if(pairedPlan())return pairedTracks();
   return Object.keys(bends).filter(k=>k!=='23').map(k=>{
@@ -150,7 +155,7 @@ function cargo(route,i){
   const color=emitted?'var(--ink)':'var(--accent)';
   return `<g class="cargo" data-work="${ticket}" data-output="${emitted}" data-cargo="${i}" data-pin="cargo-${e.i}-${to}" role="button" tabindex="0" aria-label="${flightLabel(route)} · ${roles[from].name} to ${roles[to].name}" style="color:${color}">
 
-    <ellipse fill="var(--ink)" opacity=".16" pointer-events="none"/>
+    <path fill="var(--ink)" opacity=".16" pointer-events="none"/>
     <g stroke="var(--ink)" stroke-width="1.3"></g>
     <circle r="22" cy="-7" fill="transparent"/>
   </g>`;
@@ -188,7 +193,7 @@ function showTraffic(e,reproject=false){
       <code data-remaining="${work[0].end.i}"></code></button>`:idx<log.length-1?`<button class="response" data-go="${idx+1}">Next record <code data-remaining="${idx+1}"></code></button>`:'<button class="link" data-go="0">Back to dispatch ↺</button>';
     if(lastRecord!==String(e.i)){settle($('sequence'));settle($('waiting'))}
   }
-  $('belts').innerHTML=transfers.map(p=>`<path ${roadPath(pairedPlan()?railEnds(p):p.points)} stroke="var(--accent)" class="runningbelt"/>`).join('');
+  $('belts').innerHTML=transfers.map(p=>pairedPlan()?'<path class="runningbelt routeMarks" fill="var(--accent)"/>':`<path d="${chain(p.points.map(ground))}" stroke="var(--accent)" class="runningbelt"/>`).join('');
   $('ports').innerHTML=editing?'':transfers.map(p=>port(p,false)+port(p,true)).join('');
   for(const node of all('#factory > .cargo'))node.remove();
   $('packages').innerHTML=transfers.map(cargo).join('');
@@ -315,13 +320,6 @@ function loopRoute(from,to){
   for(let i=(start+1)%circuit.length;i!==end;i=(i+1)%circuit.length)trunk.push(circuit[i]);
   return [origins[from],...lead(from,false),...trunk,...lead(to,true).reverse(),origins[to]];
 }
-// Project the entire road, including its width and sleepers. A stroked
-// screen-space polyline would be a different width at every turn.
-function roadPath(points){
-  if(!pairedPlan())return `d="${chain(points.map(ground))}"`;
-  const [a,b]=plane(1,0),[c,d]=plane(0,1);
-  return `d="${chain(points.map(([x,y])=>[x-515,(y-281)/.48]))}" transform="matrix(${a} ${b} ${c} ${d} 515 281)"`;
-}
 function gatePoint(p,arrive){
   const [a,b]=arrive?p.points.slice(-2).reverse():p.points;
   const x=b[0]-a[0],y=(b[1]-a[1])/.48;
@@ -336,12 +334,52 @@ function loopSections(){
   }));
   return [[...circuit,circuit[0]],...branches];
 }
+// A belt has two parallel edges on the floor. Project the joins and each
+// sleeper individually so the near end gets wider as the camera approaches.
+function railGeometry(points){
+  const pieces=[];
+  let travel=0;
+  for(let i=1;i<points.length;i++){
+    const start=points[i-1],end=points[i],length=floorDistance(start,end);
+    if(length<.001)continue;
+    const dx=(end[0]-start[0])/length,dy=(end[1]-start[1])/(.48*length);
+    pieces.push({start,end,dx,dy,length,travel});
+    travel+=length;
+  }
+  return pieces;
+}
+function railBand(parts,width){
+  if(!parts.length)return '';
+  const half=width/2,left=[],right=[];
+  const loop=parts[0].start===parts.at(-1).end;
+  const edge=(a,b,[x,y])=>{
+    const k=half/Math.max(.35,1+a.dx*b.dx+a.dy*b.dy);
+    const u=-(a.dy+b.dy)*k,v=(a.dx+b.dx)*k*.48;
+    left.push(ground([x+u,y+v]));right.push(ground([x-u,y-v]));
+  };
+  let prev=loop?parts.at(-1):parts[0];
+  for(const a of parts){edge(prev,a,a.start);prev=a}
+  const {start:[x,y],length,dx,dy}=prev;
+  edge(prev,loop?parts[0]:prev,[x+dx*length,y+dy*.48*length]);
+  return chain(left.concat(right.reverse()))+'Z';
+}
+function railMarks(parts,width,dash,gap,offset=0){
+  let path='';
+  const step=dash+gap,h=width/2;
+  for(const {start:[x,y],dx,dy,length,travel} of parts){
+    const pt=(t,w)=>ground([x+dx*t-dy*w,y+.48*(dy*t+dx*w)]);
+    for(let t=offset-travel%step-step;t<length;t+=step){
+      const l=Math.max(t,0),r=Math.min(t+dash,length);
+      if(r>l)path+=chain([pt(l,-h),pt(l,h),pt(r,h),pt(r,-h)])+'Z';
+    }
+  }
+  return path;
+}
 function pairedTracks(){
-  const lines=loopSections();
-  const layer=(color,width,dash='')=>lines.map((p,i)=>`<path ${roadPath(p)} data-bay="${i?Math.floor((i-1)/2):'loop'}" stroke="var(--${color})" stroke-width="${width}" ${dash}/>`).join('');
-  // Draw all outlines before the shared bed so the forks have no seams.
-  return `<g class="loopBed" stroke-linejoin="round" stroke-linecap="butt">
-    ${layer('ink',35)}${layer('paper',31)}${layer('shade',25)}
-    ${layer('paper',23,'stroke-dasharray="6 2"')}
-    </g>`;
+  const lines=loopSections().map(railGeometry);
+  const layer=(color,width)=>lines.map((parts,i)=>`<path d="${railBand(parts,width)}" data-bay="${i?Math.floor((i-1)/2):'loop'}" fill="var(--${color})"/>`).join('');
+  return `<g class="loopBed">
+    ${layer('ink',35)}${layer('paper',31)}${layer('shade',25)}${layer('paper',23)}
+    <path d="${lines.map(p=>railMarks(p,23,2,6)).join('')}" fill="var(--rim)"/>
+  </g>`;
 }

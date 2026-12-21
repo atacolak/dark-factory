@@ -1155,7 +1155,7 @@ body.split{background:var(--fog)}
 @media(max-width:800px){#detail:has(#taskMessage .decisions){overflow:visible}}
 /* Keep the bed in world coordinates, including the bevel at each fork. */
 #tracks .loopBed{filter:drop-shadow(0 1.5px 0 var(--rim)) drop-shadow(0 1px 0 var(--ink))}
-#tracks .loopBed [stroke-dasharray]{stroke:color-mix(in srgb,var(--ink) 12%,var(--paper))}
+#art #factory .runningbelt.routeMarks{stroke:none}
 #tracks .loopBed [stroke="var(--shade)"]{stroke:var(--rim)}
 /* The stage objective stays with the floor while the event strip changes. */
 #app:not(.clean) #art .plate-top #scene{font-size:clamp(22px,1.95vw,34px);text-wrap:balance}
@@ -1170,6 +1170,7 @@ body.split{background:var(--fog)}
   #app #art:not(.editing) .plate-top{
     align-self:start;justify-self:start;pointer-events:none;z-index:1;
     width:min(42cqw,440px);padding:14px 0 6px;
+    background:radial-gradient(ellipse at left 42%,var(--paper) 8%,#f4f1e9da 58%,transparent 75%);
     text-shadow:0 0 6px var(--paper),0 0 3px var(--paper),0 0 2px var(--paper)
   }
   #app:not(.clean) #art:not(.editing) .drawing .camera{top:auto;bottom:10px;transform:none}
@@ -1236,7 +1237,7 @@ body.split{background:var(--fog)}
 .glassMeter{position:absolute;bottom:3px;left:8px;right:8px;height:2px;overflow:hidden;background:#19191920;border-radius:1px}
 .glassMeter i{display:block;height:100%;background:var(--accent);transform-origin:left}
 .stationGlass:not(.busy) .glassMeter i{background:var(--sub)}
-#flightDeck .parcelGlass{width:158px;height:52px;padding:4px 7px 6px;background:linear-gradient(155deg,#fffdf8ed,#f5f2e9cf);z-index:2}
+#flightDeck .parcelGlass{width:158px;height:50px;padding:4px 7px;background:linear-gradient(155deg,#fffdf8ed,#f5f2e9cf);z-index:2}
 #flightDeck .parcelGlass:after{content:'';position:absolute;top:100%;left:var(--stem-x);height:var(--stem-h);width:1px;background:var(--ink);opacity:.53;transform-origin:0 0;transform:rotate(var(--stem-angle));pointer-events:none}
 #flightDeck .flightType{font:11px/1.15 Mono;text-transform:uppercase;justify-self:start}
 #flightDeck .flightType:before{content:'';display:inline-block;width:6px;height:6px;background:var(--accent);margin-right:5px;vertical-align:1px}
@@ -1250,17 +1251,17 @@ body.split{background:var(--fog)}
 #factory .cargo>g{transition:filter .15s}
 #factory .cargo.pointed>g{filter:drop-shadow(0px 0px 2px var(--accent))}
 #art #factory .runningbelt.subdued{opacity:.16}
-#art #factory .runningbelt.pointed{opacity:1;stroke:var(--accent);stroke-width:7}
+#art #factory .runningbelt.pointed{opacity:1}
 #flightDeck.narrow .stationGlass{width:110px;height:41px;padding-inline:6px}
 #flightDeck.narrow .stationGlass b{font-size:15px}
 #flightDeck.narrow .labelLine{font-size:11px}
-#flightDeck.narrow .parcelGlass{width:124px;height:45px;padding:2px 5px 4px;gap:0 2px}
+#flightDeck.narrow .parcelGlass{width:124px;height:44px;padding:2px 5px;gap:0 2px}
 #flightDeck.narrow .parcelGlass b{font-size:13px}
 #flightDeck.narrow :is(.parcelGlass .labelLine,time,.flightType){font-size:9.5px}
 #flightDeck.phone .stationGlass{width:86px;height:35px;padding:3px 4px 5px}
 #flightDeck.phone .stationGlass b{font-size:12px}
 #flightDeck.phone .stationGlass b:before{display:none}
-#flightDeck.phone .parcelGlass{width:110px;height:40px;padding:2px 4px 4px;gap:0}
+#flightDeck.phone .parcelGlass{width:110px;height:40px;padding:2px 4px;gap:0}
 #flightDeck.phone .parcelGlass b{font-size:11px}
 #flightDeck.phone :is(.parcelGlass .labelLine,time,.flightType,.labelLine){font-size:8px}
 #flightDeck.phone .glassMeter{bottom:2px;left:4px;right:4px;height:1.5px}
@@ -1285,6 +1286,8 @@ body.split{background:var(--fog)}
   #art .drawing .camera #camZoom{display:none}
   #art .camera #cameraViews{left:0;bottom:100%}
 }
+@property --shot{syntax:'<length>';inherits:true;initial-value:0px}
+#app #art.framing{transition:--shot .46s cubic-bezier(.4,0,.2,1)}
 /* Only an explicit camera command sets the framing. Inspecting and resizing are independent. */
 @media(min-width:801px){
   #app #art[data-mode=floor]{--camLeft:42px;--shot:0px}

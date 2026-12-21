@@ -1,11 +1,42 @@
-// Isometric drawing. Positions describe the five roles, never a physical measurement.
+// Clip the two families of world grid lines to a band in camera space.
+// That keeps the far side of the table out of the near clipping plane.
+function drawGrid(){
+  const {x,y,zoom,tilt}=camera;
+  const [cx,cy]=toFloor(x,y),span=1220/zoom;
+  const low=floorOffset(0,-535/zoom)[1],high=floorOffset(0,590/zoom)[1];
+  const radius=(span+Math.abs(low)/tilt+Math.abs(high)/tilt)*1.5;
+  let path='';
+  for(const sign of [-1,1]){
+    const [a,b]=plane(1,sign),[u,v]=plane(1,-sign);
+    const phase=(cx-515-sign*(cy-281)/.48)/2;
+    const count=Math.min(150,Math.ceil(radius/64));
+    for(let i=-count;i<=count;i++){
+      const offset=i*32-phase%32;
+      const dx=u*offset,dy=v*offset;
+      let start=-radius,end=radius;
+      if(Math.abs(b)<1e-6){
+        if(dy<low||dy>high)continue;
+      }else{
+        start=Math.max(start,((b>0?low:high)-dy)/b);
+        end=Math.min(end,((b>0?high:low)-dy)/b);
+        if(start>=end)continue;
+      }
+      const at=t=>project([x+dx+a*t,y+dy+b*t]);
+      path+=chain([at(start),at(end)]);
+    }
+  }
+  return `<path d="${path}" fill="none" stroke="var(--ink)" stroke-width=".68" opacity=".13" pointer-events="none"/>`;
+}
+
+// Perspective drawing. Positions describe the five roles, never a physical measurement.
 function drawFloor() {
   const paper='var(--paper)',ink='var(--ink)',edge='var(--sub)',light='var(--fog)',shadow='var(--shade)';
-  const pt=(x,y,z=0)=>plane(x-y,x+y,z);
+  const bases=origins.map(aimPoint);
+  let sx,sy,lens,base;
+  const pt=(x,y,z=0)=>lens(x-y,x+y,z);
   centers=origins.map(ground);
-  const sx=nearX(),sy=nearY();
   const path=(points,fill='none',width=1,color=ink,close=false)=>
-    `<path d="M${points.map(p=>p.join(',')).join('L')}${close?'Z':''}" stroke="${color}" stroke-width="${width}" fill="${fill}"/>`;
+    `<path d="${chain(points)}${close?'Z':''}" stroke="${color}" stroke-width="${width}" fill="${fill}"/>`;
   const face=(points,fill,w=1,c)=>path(points.map(p=>pt(...p)),fill,w,c,true);
   const line=(a,b,w,c)=>path([pt(...a),pt(...b)],'none',w,c);
   const many=(n,fn)=>Array.from({length:n},(_,i)=>fn(i)).join('');
@@ -16,11 +47,21 @@ function drawFloor() {
       +face([[x,y,k],[a,y,k],[a,b,k],[x,b,k]],top,w);
   }
   function tube(x,y,z,r,h,f=light){
-    h*=vertical();const [a,b]=pt(x,y,z),t=b-h;
-    return `<g transform="translate(${a},${t})" stroke="${ink}" stroke-width="1.2">
-      <path d="M-${r} 0v${h}a${r} ${r*camera.tilt} 0 0 0 ${2*r} 0V0" fill="${f}"/>
-      <path d="M${r*.45} 0v${h}" stroke="${edge}" stroke-width="${r*.55}" opacity=".25"/>
-      <ellipse rx="${r}" ry="${r*camera.tilt}" fill="${paper}"/></g>`;
+    // Both caps and the tangent faces share one eye position. Keep the cap
+    // centre as the local origin for the moving pistons and steam.
+    const [u,v]=pt(x,y,z+h),a=x-y,b=x+y;
+    const theta=Math.atan2(cameraSide(base,0,1)-b*.92,cameraSide(base,1,0)-a*.92);
+    const rim=(angle,height)=>{
+      const [px,py]=lens(a+r*Math.cos(angle),b+r*Math.sin(angle),height);
+      return [px-u,py-v];
+    };
+    const points=Array.from({length:r>5?24:12},(_,i)=>theta-Math.PI/2+2*Math.PI*i/(r>5?24:12));
+    const front=points.slice(0,points.length/2+1);
+    const shell=front.map(t=>rim(t,z)).concat(front.slice().reverse().map(t=>rim(t,z+h)));
+    return `<g transform="translate(${u},${v})">`
+      +path(shell,f,1.2,ink,true)
+      +path([rim(theta+.48,z),rim(theta+.48,z+h)],'none',r*.55,edge)
+      +path(points.map(t=>rim(t,z+h)),paper,1.2,ink,true)+'</g>';
   }
   const neon='currentColor';
   const vent=(x,y,z,n,h)=>sy<0?'':many(n,i=>line([x+4*i,y,z],[x+4*i,y,z+h],2.1,ink));
@@ -36,7 +77,7 @@ function drawFloor() {
       +box(-35,-34,54,70,68,6)+glass(-30,-29,60,60,58,20)
       +box(-34,-32,80,68,64,5)+box(-24,-22,85,48,44,3,light)
       +tube(0,0,88,11,5)+tube(0,0,93,4,12)+line([0,0,105],[0,0,123],2)
-      +`<circle cy="-${123*vertical()}" r="4" fill="currentColor"/>`+(sy>0?box(25,32,55,7,2,4,neon,neon):'');
+      +`<circle cx="${pt(0,0,123)[0]}" cy="${pt(0,0,123)[1]}" r="4" fill="currentColor"/>`+(sy>0?box(25,32,55,7,2,4,neon,neon):'');
   }
   function mill(){
     const stacks=tube(-37,-27,0,8,83)+tube(-37,-27,79,9,6,neon)+tube(-37,-27,85,9,4)
@@ -86,27 +127,28 @@ function drawFloor() {
   const labels=centers.map(([x,y],i)=>[x-[61,42,55,46,55][i],y+camera.tilt*99+14]);
   const machines=[tower,mill,search,check,bench];
   const device=[
-    `<g transform="translate(0,${-123*vertical()})"><circle class="signal" r="10" stroke="currentColor" fill="none" stroke-width="2"/></g>`,
-    `<g class="press">${[-37,-17].map((x,i)=>line([x,-27,i?76:94],[x,-27,i?82:100],5,neon)).join('')}</g>`,
-    `<g class="scan">${line([-31,12,55],[31,12,55],4,neon)}</g>`,
-    `<g class="scan">${line([-17,33,46],[13,33,46],3,neon)}</g>`,
-    `<g class="scan">${line([-35,16,44],[10,16,44],2,neon)}</g>`
+    ()=>`<g transform="translate(${pt(0,0,123)})"><circle class="signal" r="10" stroke="currentColor" fill="none" stroke-width="2"/></g>`,
+    ()=>`<g class="press">${[-37,-17].map((x,i)=>line([x,-27,i?76:94],[x,-27,i?82:100],5,neon)).join('')}</g>`,
+    ()=>`<g class="scan">${line([-31,12,55],[31,12,55],4,neon)}</g>`,
+    ()=>`<g class="scan">${line([-17,33,46],[13,33,46],3,neon)}</g>`,
+    ()=>`<g class="scan">${line([-35,16,44],[10,16,44],2,neon)}</g>`
   ];
-  const plant=centers.map((p,i)=>[...p,i]).sort((a,b)=>a[1]-b[1]).map(([x,y,i])=>`<g class="machine" data-seat="${i}" data-pin="machine-${i}" role="button" tabindex="0" aria-label="Inspect ${DATA.roles[i].name}">
+  const plant=centers.map((p,i)=>[...p,i]).sort((a,b)=>a[1]-b[1]).map(([x,y,i])=>{
+    base=bases[i];sx=nearX(base);sy=nearY(base);lens=localLens(base,.92);
+    return `<g class="machine" data-seat="${i}" data-pin="machine-${i}" role="button" tabindex="0" aria-label="Inspect ${DATA.roles[i].name}">
     <g transform="translate(${x},${y})"><path d="${chain([[-55,-55],[55,-55],[55,55],[-55,55]].map(([a,b])=>pt(a,b,-12)))}Z" fill="var(--shade)" opacity=".45"/>
     <path class="halo" d="${chain([[-60,-60],[60,-60],[60,60],[-60,60]].map(([a,b])=>pt(a,b,-4)))}Z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-dasharray="6 4"/>
-    <g transform="scale(.92)">${deck()}<g class="unit" id="unit-${i}">${machines[i]()}${sy>0||i<2?device[i]:''}</g></g></g>
+    <g transform="scale(.92)">${deck()}<g class="unit" id="unit-${i}">${machines[i]()}${sy>0||i<2?device[i]():''}</g></g></g>
 
     ${editing?`<g class="caption" transform="translate(${labels[i].join(',')})">
       <rect x="-6" y="-6" width="193" height="32" fill="${paper}"/>
       <rect width="23" height="23" fill="currentColor"/><text x="11.5" y="16.5" text-anchor="middle" fill="${paper}" font-size="13" font-family="Mono">0${i+1}</text>
-      <text x="31" y="19" font-family="Head">${roles[i].name}</text></g>`:''}</g>`).join('');
+      <text x="31" y="19" font-family="Head">${roles[i].name}</text></g>`:''}</g>`;}).join('');
   return `<svg id="factory" viewBox="${cameraBox()}" data-angle="${cameraKey()}" xmlns="http://www.w3.org/2000/svg" stroke-linejoin="round">
     <defs><pattern id="hatch" patternUnits="userSpaceOnUse" width="5" height="5"><path d="M0 5L5 0" stroke="var(--rim)" stroke-width=".8"/></pattern>
-    <pattern id="iso" patternUnits="userSpaceOnUse" width="64" height="30.72" x="3" y="4.52">
-      <path d="M0 0L64 30.72M64 0L0 30.72" stroke="var(--ink)" stroke-width=".7" opacity=".13"/>
-      <circle cx="32" cy="15.36" r="1.05" fill="var(--ink)" opacity=".20"/></pattern></defs>
-    <g transform="${cameraMatrix()}"><rect x="-4096" y="-4096" width="8192" height="8192" fill="url(#iso)"/></g>
+    </defs>
+    <rect x="-5000" y="-5000" width="10000" height="10000" fill="transparent"/>
+    ${drawGrid()}
     <g id="tracks" fill="none">${beltNetwork()}</g>
     <g id="belts" fill="none" pointer-events="none"></g>
     ${plant}
@@ -135,13 +177,13 @@ function showMeter(el,title,time,fraction){
   const {line,timer,bar}=el;
   if(line.textContent!==title)line.textContent=title;
   if(timer.textContent!==time)timer.textContent=time;
-  bar.style.transform='scaleX('+fraction+')';
+  if(bar)bar.style.transform='scaleX('+fraction+')';
 }
 function noteButton(parent,attr,number,content){
   const b=document.createElement('button');
   b.type='button';b.tabIndex=-1;b.dataset[attr]=number;
   b.className=attr==='seat'?'stationGlass':'parcelGlass';
-  b.innerHTML=content+'<span class="glassMeter"><i></i></span>';
+  b.innerHTML=content+(attr==='seat'?'<span class="glassMeter"><i></i></span>':'');
   b.line=b.querySelector('.labelLine');b.timer=b.querySelector('time');b.bar=b.querySelector('.glassMeter i');
   parent.append(b);return b;
 }
@@ -206,25 +248,38 @@ function layoutFrame(svg,deck){
   deck.classList.toggle('narrow',narrow);deck.classList.toggle('phone',phone);
   const actors=centers.map(([x,y],i)=>{
     const [u,v]=point(x,y);
-    return [u,v,(i===0?122:i===1?106:84)*vertical()*scale];
+    const base=aimPoint(origins[i]),k=lensScale(base[1]);
+    const roof=project(base,(i===0?122:i===1?106:84)*.92);
+    return [u,v,Math.max(0,y-roof[1])*scale,k*scale];
   });
   const width=phone?86:narrow?110:135,height=phone?35:narrow?41:46;
   // Keep a tap target clear in the centre of each building, even side-on.
   const taken=obstacles.slice();
-  for(const [x,y,roof] of actors){
-    const mid=y-roof*.32,pad=Math.min(19,24*scale);
+  for(const [x,y,roof,size] of actors){
+    const mid=y-roof*.32,pad=Math.min(19,24*size);
     if(x>=0&&x<bounds[2]&&mid>=bounds[1]&&mid<=bounds[3])taken.push([x-pad,mid-pad,x+pad,mid+pad]);
   }
-  for(const [i,[x,y,roof]] of actors.entries()){
+  // Reserve the first case-length outside a gate, so the station timer
+  // doesn't sit over the box at hand-off. This stays still while it travels.
+  if(pairedPlan())for(const p of transfers){
+    if(p.local)continue;
+    for(const incoming of [false,true]){
+      const [x,y]=ground(gatePoint(p,incoming)),[u,v]=point(x,y);
+      const pad=Math.min(66,21*scale);
+      if(u>=0&&u<bounds[2]&&v>=bounds[1]&&v<=bounds[3]+pad)
+        taken.push([u-pad,v-pad*1.45,u+pad,v+pad*.35]);
+    }
+  }
+  for(const [i,[x,y,roof,size]] of actors.entries()){
     const b=deck.stations[i];
-    if(x+95*scale<0||x-95*scale>frame.width||y+50*scale<bounds[1]||y-roof>bounds[3]){
+    if(x+95*size<0||x-95*size>frame.width||y+50*size<bounds[1]||y-roof>bounds[3]){
       b.hidden=true;continue
     }
     // Anchor at the outside edge of the plant. Leave the centre of the loop to parcels.
     const above=y<point(camera.x,camera.y)[1];
     const atTop=y-roof-height-9;
-    const top=above?atTop:y+97*scale*camera.tilt+8;
-    const side=above&&atTop<bounds[1]?x+(x>bounds[2]*.65?-width-62*scale:62*scale):x-width/2;
+    const top=above?atTop:y+97*size*camera.tilt+8;
+    const side=above&&atTop<bounds[1]?x+(x>bounds[2]*.65?-width-62*size:62*size):x-width/2;
     const rect=noteSlot(side,top,width,height,bounds,taken,false);
     placeNote(b,rect);
     taken.push(rect);
@@ -305,7 +360,8 @@ function alignFloor(hit){
     const [x,y]=point(p.cx,p.cy);
     if(x<-15||x>frame.width+15||y<bounds[1]-12||y>bounds[3]+12){b.hidden=true;continue}
     const half=Math.max(7,(p.anchor[3]-p.anchor[1])*scale/2);
-    used.push([x-11,y-half,x+11,y+half]);show.push({p,x,y,half});
+    const side=Math.max(11,(p.anchor[2]-p.anchor[0])*scale/2);
+    used.push([x-side,y-half,x+side,y+half]);show.push({p,x,y,half});
   }
   for(const [i,b] of deck.stations.entries()){
     b.classList.toggle('endpoint',!!active&&(active.from===i||active.to===i));
@@ -325,7 +381,7 @@ function alignFloor(hit){
     b.style.setProperty('--stem-h',Math.max(0,len-1)+'px');
     b.style.setProperty('--stem-angle',Math.atan2(u-x,y-half-v)+'rad');
     const timed=Number.isFinite(p.arrival);
-    showMeter(b,roles[p.from].name+' → '+roles[p.to].name,timed?elapsed(p.arrival-clock):'',timed?flightFraction(p):progress);
+    showMeter(b,roles[p.from].name+' → '+roles[p.to].name,timed?elapsed(p.arrival-clock):'');
   }
 }
 let watchedFloor;

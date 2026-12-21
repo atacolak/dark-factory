@@ -118,11 +118,6 @@ function editHandles(){
     }).join('');
   }).join('')}</g>`;
 }
-function toFloor(x,y){
-  const a=-camera.yaw*Math.PI/180,cos=Math.cos(a),sin=Math.sin(a);
-  const u=x-515,v=(y-281)/camera.tilt;
-  return [515+u*cos-v*sin,281+(u*sin+v*cos)*.48];
-}
 function editTarget(el){
   if(!editing)return;
   const node=el.closest('[data-joint],.machine');if(!node)return;
