@@ -77,6 +77,11 @@ function indexTaskPosts(messages,events){
   }
   return matches;
 }
+// A direct message link may only open the packet selected in this replay.
+window.addEventListener('DOMContentLoaded',()=>{
+  if(onScreen&&!embedded&&parcel&&!$('modal').open&&options.get('message')===String(parcel.e.i))
+    readTaskPost(parcel.e);
+});
 function readTaskPost(e){
   const post=taskPosts.get(e);if(!post)return;
   const later=clock<sec(post.at.slice(0,8));
@@ -85,7 +90,7 @@ function readTaskPost(e){
     <small>${post.at} UTC${later?' · Later in replay':''}</small>
     <div class="row">
       <h2>${title} · ${esc(post.author)}</h2>
-      <div class="postSwitch" role="group" aria-label="Packet messages">${taskPostButtons(parcel.e,parcel.job)}</div>
+      <div class="postSwitch" role="group" aria-label="Packet messages">${taskPostButtons(parcel.e,parcel.job,e)}</div>
     </div>
     <p>Private details redacted. Mentions use role names.</p>
     <pre></pre>
@@ -94,7 +99,7 @@ function readTaskPost(e){
   reader.querySelector('pre').textContent=post.text;
   bindTaskPosts(reader);
   const active=reader.querySelector('[data-post="'+e.i+'"]');
-  active.setAttribute('aria-pressed','true');
+  for(const button of reader.querySelectorAll('[data-post]'))button.setAttribute('aria-pressed',String(button===active));
   active.focus({preventScroll:true});
 }
 function bindTaskPosts(container){
@@ -102,36 +107,46 @@ function bindTaskPosts(container){
     b.onclick=()=>readTaskPost(log[+b.dataset.post]);
   }
 }
-function taskPostButtons(e,job){
-  const link=(entry,label)=>{
-    const post=taskPosts.get(entry);if(!post)return '';
+function taskPostButtons(e,job,reading){
+  const entries=new Map();
+  const add=(entry,label)=>{
+    const post=taskPosts.get(entry);if(!post)return;
     const title=actor(entry)+' · '+post.at.slice(0,8)+' UTC';
-    return `<button data-post="${entry.i}" title="${title}">${label||(entry.k==='OPEN'?'ASSIGN':entry.k)}</button>`;
+    entries.set(entry,`<button data-post="${entry.i}" title="${title}">${label||(entry.k==='OPEN'?'ASSIGN':entry.k)}</button>`);
   };
-  let links='';
   if(job){
-    links=link(e);
+    add(e);
     if(e.k==='BUILD'){
       const update=cycle().events.find(x=>x.k==='BUILD'&&x.h===e.h&&x.i>e.i&&known(x));
-      if(update)links+=link(update,'Update');
+      if(update)add(update,'Update');
     }
     // The floor coalesces a reminder with work already on the same route.
     const nudge=cycle().events.find(n=>n.k==='NUDGED'&&known(n)&&n.i>e.i&&n.i<job.end.i&&
       n.r===job.from&&routes(n).includes(job.r)&&taskPosts.get(n)?.text.includes('Awaited: '+job.end.k+' on stage '+e.s));
-    if(nudge)links+=link(nudge,'Nudge');
+    if(nudge)add(nudge,'Nudge');
     // Keep an unseen verdict out of the preview. Reading it is opt-in.
-    links+=link(job.end,!known(job.end)&&e.k==='BUILD'?'Reply':null);
+    add(job.end,!known(job.end)&&e.k==='BUILD'?'Reply':null);
   }else if(e.k==='BUILD'){
     const version=cycle().versions.find(v=>v.e.h===e.h);
-    links=link(e);
+    add(e);
     if(version)for(const reply of [version.check,version.test]){
-      if(parcel.to===0||parcel.to===reply.r)links+=link(reply,actor(reply));
+      if(parcel.to===0||parcel.to===reply.r)add(reply,actor(reply));
     }
   }else{
     const source=cycle().jobs.find(j=>j.end===e)?.start;
-    links=link(source)+link(e);
+    add(source);add(e);
   }
-  return links;
+  // The reader follows the displayed BUILD, even when opened from a FIX.
+  // Keep both reviewers in a stable order without moving the replay clock.
+  if(reading){
+    const version=cycle().versions.find(v=>v.e.s===reading.s&&v.e.h===reading.h&&
+      (reading.k==='BUILD'||reading===v.check||reading===v.test));
+    if(version)for(const reply of [version.check,version.test]){
+      entries.delete(reply);
+      add(reply,known(reply)?reply.k:actor(reply));
+    }
+  }
+  return [...entries.values()].join('');
 }
 function taskArchive(e,job){
   const links=taskPostButtons(e,job);

@@ -425,11 +425,13 @@ body.split{background:var(--fog)}
 @media(max-width:359px){header #brand svg{display:none}#brand b{font-size:21px}.tools #versions{max-width:25vw}.tools #holdB{padding:5px 3px}}
 
 /* workspace tasks */
-#taskMessage .postSwitch{display:flex;gap:14px}
+#taskMessage .row{position:sticky;top:49px;background:var(--paper);padding:4px 0}
+#taskMessage .postSwitch{display:flex;flex-wrap:wrap;gap:0 14px}
+@media(max-width:380px){#taskMessage .row{top:47px}}
 #taskMessage .postSwitch:not(:has(button+button)){display:none}
-#taskMessage .postSwitch button{font-size:13px;padding:8px 0;color:var(--sub);border-bottom:2px solid transparent}
+#taskMessage .postSwitch button{font-size:13px;padding:10px 0;color:var(--sub);border-bottom:2px solid transparent}
 #taskMessage .postSwitch button:hover{color:var(--ink)}
-#taskMessage .postSwitch [aria-pressed]{color:var(--ink);border-color:var(--accent)}
+#taskMessage .postSwitch [aria-pressed=true]{color:var(--ink);border-color:var(--accent)}
 #taskMessage h2{margin:0;font:22px/1.25 Bold,sans-serif;letter-spacing:-.025em}
 #taskMessage small{font-size:11px}
 #taskMessage p{font-size:13px;color:var(--sub);margin:6px 0 16px}
