@@ -258,43 +258,65 @@ function jobCaption(j){
   return j.start.k==='OPEN'?['','Service interface','Policy inputs','Spec checks','Scoring rules'][j.r]:
     j.start.k==='BUILD'?j.name+' · '+j.start.h:j.name;
 }
-function ledgerRow(j){
-  const done=known(j.end),failed=done&&j.end.k==='FAIL';
-  const r=j.r,active=done?'ledgerDone'+(failed?' issue':''):'wip';
+function ledgerRow(j,to=0){
+  const sent=known(j.end),done=received(j.end,to),failed=done&&j.end.k==='FAIL';
+  const r=j.r,active=done?'ledgerDone'+(failed?' issue':''):sent?'returning':'wip';
   const open=`<button class="workName" data-seat="${r}">${roles[r].name}</button>`;
   const finish=failed?'Failed':'Completed';
   const last=done?`<button class="outcomeLink" data-letter="${j.end.i}" aria-label="${roles[r].name} · ${finish} · Open message">${finish}</button>`:
+    sent?`<button class="incomingReply" data-letter="${j.end.i}">On the way</button>`:
     `<button class="until" data-go="${j.end.i}" data-packet="${j.end.i}.${replyTarget(j,cycle())}" title="Jump to ${roles[r].name}’s reply"><span data-remaining="${j.end.i}"></span> →</button>`;
-  const tick=done?`<svg viewBox="0 0 16 16"><path d="${failed?'M4 4L12 12M4 12L12 4':'M2 8L6 12L14 3'}" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>`:'';
+  const tick=done?markDone(failed):'';
   return `<div class="ledgerRow ${active}" data-arrival="${j.end.i}" data-pin="reply-${j.end.i}">
     <div class="ledgerLine"><i aria-hidden="true">${tick}</i>${open}
-    <button class="rowTask" ${done?'data-letter="'+j.end.i+'"':'data-job="'+j.end.i+'"'}>${jobCaption(j)}</button>${last}</div>
+    <button class="rowTask" ${sent?'data-letter="'+j.end.i+'"':'data-job="'+j.end.i+'"'}>${jobCaption(j)}</button>${last}</div>
     <div class="workmeter"><i data-bar="${j.end.i}"></i></div>
   </div>`;
 }
 
+// Only the archived ledger revisions say when requirements were checked.
+const requirementNames=[
+  ['Start the service and retain its state','Validate versions, dates and names','Isolate teams and rotate access tokens','Record releases and advisories','Track deployments and scans','Update exposure deadlines','Enforce daily plan rules','Compute the risk summary','Replay retries without duplicate writes','Restore state from an export','Beat the reference policy'],
+  ['Track packages by ecosystem','Order versions within each ecosystem','Filter exposures by ecosystem','Count shared upgrade slots','Handle withdrawn releases','Enforce deployment freezes','Import stage 1 data','Serve the self-contained dashboard','Keep stage 1 working','Beat the reference policy'],
+  ['Check release dependencies','Explain direct and indirect exposures','Keep upgraded packages compatible','Replay risk at a past date','Recover a deployment at a past date','Import stage 2 data','Keep earlier stages working','Beat the reference policy'],
+  ['Apply advisory corrections and withdrawals','Record late reports of exploitation','Order exposure changes within each day','Accept late scans within the allowed window','Reconstruct what was known on a date','Apply accepted risk','Preserve the prior version after a failed upgrade','Import stage 3 data','Keep earlier stages working','Beat the reference policy']
+];
 function liveLedger(c){
-  const latest=ledgers().at(-1);
+  const entries=ledgers(),latest=entries.at(-1);
   if(!latest)return '';
-  const before=ledgers().at(-2);
   const req=stages[c.s-1].req,done=latest.book.checks;
+  const names=[...requirementNames[c.s-1],'Verifier accepts the build','Evaluator passes the load test'];
   return `<details id="requirements" data-pin="book-${latest.h}"><summary>
     <span>Ledger</span><span>${done.length} / ${req.length} checked</span></summary>
-    <div class="ledgerSource"><code>${latest.t} · ${latest.h}</code><p>${excerpt(latest.book.entry)}</p></div>
-    ${req.map((text,i)=>`<div class="ruleCheck ${done.includes(i)?'ledgerDone':''}" data-arrival="${before?.book.checks.includes(i)?-1:latest.i}"><i>${done.includes(i)?'✓':'·'}</i><span>${excerpt(text)}</span></div>`).join('')}
+    <div class="ledgerVersion"><time>${latest.t} UTC</time><code>${latest.h}</code></div>
+    ${req.map((text,i)=>{
+      const checked=done.includes(i);
+      return `<details class="criterion${checked?' ledgerDone':''}" data-arrival="${checked?entries.find(b=>b.book.checks.includes(i)).i:-1}">
+        <summary><span role="img" aria-label="${checked?'Checked':'Open'}">${checked?markDone():''}</span>${esc(names[i])}</summary>
+        <p>${excerpt(text.replace(/^R\d+:\s*/,''))}</p></details>`;
+    }).join('')}
   </details>`;
 }
-function workBoard(c){
-  if(!known(c.open))return '';
+function markDone(failed=false){
+  return `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="${failed?'M4 4L12 12M4 12L12 4':'M2 8L6 12L14 3'}" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>`;
+}
+
+function ledgerJobs(c){
+  if(!known(c.open))return [];
   const contracts=c.jobs.filter(j=>j.start===c.open);
   const phase=contracts.some(j=>!known(j.end)||j.end.i===idx);
-  const current=[1,2,3,4].flatMap(r=>{
+  return [1,2,3,4].flatMap(r=>{
     const jobs=c.jobs.filter(j=>j.r===r&&known(j.start)).sort((a,b)=>b.start.i-a.start.i);
     if(phase)return contracts.filter(j=>j.r===r);
     return jobs.filter((j,i)=>i===0||!known(j.end)||j.end.i===idx);
   });
-  return `<div id="ledger" data-pin="jobs-${c.s}">${current.map(ledgerRow).join('')}</div>`+liveLedger(c);
 }
+function workBoard(c){
+  const current=ledgerJobs(c);
+  if(!current.length)return '';
+  return `<div id="ledger" data-pin="jobs-${c.s}">${current.map(j=>ledgerRow(j)).join('')}</div>`+liveLedger(c);
+}
+// A time seeks the replay. The row itself opens its source in place.
 function stationHistory(r,mine){
   const stage=cycle();
   const jobs=stage.jobs.filter(j=>j.r===r&&known(j.start));
@@ -303,22 +325,25 @@ function stationHistory(r,mine){
     const received=x.r!==r;
     const desc=received?'From '+actor(x):x.files?x.h:x.h||'To Conductor';
     const title=x.book?'Ledger':x.files?'Commit':x.k==='OPEN'?'Assignment':outcome(x);
-    const more=x.files?`<p class="traceSubject">${esc(x.d)}</p>${traceFiles(x)}`:
-      taskPosts.has(x)?`<button class="ref" data-letter="${x.i}">Message</button>`:'';
-    return `<details class="pastEntry" data-pin="${x.files?'git-'+x.h:'trace-'+x.i}">
-      <summary><time>${x.t}</time><b>${title}</b><span>${desc}</span></summary>
-      ${x.book?`<p>${excerpt(x.book.entry)}</p>`:''}${more}
-      <button class="ref" data-go="${x.i}">Jump to ${x.t} ↗</button></details>`;
+    const time=`<button class="goTime" data-go="${x.i}" title="Replay from ${x.t} UTC" aria-label="Replay from ${x.t} UTC">${x.t}</button>`;
+    const content=`<b>${title}</b><span>${desc}</span>`;
+    const pin=x.files?'git-'+x.h:'trace-'+x.i;
+    if(taskPosts.has(x))return `<div class="pastEntry" data-pin="${pin}">${time}<button class="eventPost" data-letter="${x.i}">${content}</button></div>`;
+    if(!x.files&&!x.book)return `<div class="pastEntry" data-pin="${pin}">${time}${content}</div>`;
+    return `<div class="pastRecord">${time}<details class="pastEntry" data-pin="${pin}">
+      <summary>${content}</summary>
+      ${x.book?`<p>${excerpt(x.book.entry)}</p>`:''}
+      ${x.files?`<p class="traceSubject">${esc(x.d)}</p>${traceFiles(x)}`:''}</details></div>`;
   }).join('');
   const pending=stage.versions.filter(v=>known(v.e)&&(!known(v.check)||v.test.i>=idx));
   const simultaneous=pending.length>1?pending.map(versionBlock).join(''):'';
   const gate=r<=2&&!known(stage.handoff)?gateNote():'';
   const results=known(stage.versions[1].test)?stageOutput(stage):'';
-  return `<details id="evidence"><summary>Station history<span>${events.length}</span></summary>
-    <div class="archiveBody">${gate}${simultaneous}${results}${rows||'<p>No stage records yet.</p>'}</div>
-
+  return `<details id="evidence"><summary><span class="eventBack">← Back</span><span class="eventCount">History · ${events.length}</span></summary>
+    <div class="archiveBody">${rows||'<p>No stage records yet.</p>'}${gate}${simultaneous}${results}</div>
   </details>`;
 }
+
 
 // The clock and cycle are authoritative. Never carry a verdict between revisions.
 function inspectWork(e,seat){
@@ -345,9 +370,9 @@ function inspectWork(e,seat){
     </div>`;
   };
   const checks=x=>[x.check,x.test].map(a=>{
-    if(known(a))return `<button class="delivered" data-go="${a.i}" data-packet="${a.i}.0"><span>${actor(a)}</span><b>${a.k} ↗</b></button>`;
+    if(received(a,1))return `<button class="delivered" data-go="${a.i}" data-packet="${a.i}.1"><span>${actor(a)}</span><b>${a.k} ↗</b></button>`;
     const job=c.jobs.find(j=>j.end===a);
-    return ledgerRow(job);
+    return ledgerRow(job,1);
   }).join('');
 
   const hero=(title,why='')=>`<h3>${esc(title)}</h3>${why?`<p>${esc(why)}</p>`:''}`;
@@ -360,13 +385,16 @@ function inspectWork(e,seat){
   }else if(!focus&&e.k==='DISPATCH'){
     body=hero('Select the most urgent upgrades','The fleet has more vulnerable packages than maintenance slots.');
   }else if(r===0){
-    const closed=v&&known(v.check)&&known(v.test)&&v.test.k==='PASS';
-    const waiting=work.filter(j=>j.start===c.open);
+    const closed=v&&received(v.check)&&received(v.test)&&v.test.k==='PASS';
+    const waiting=c.jobs.filter(j=>j.start===c.open&&known(j.start)&&!received(j.end));
+    const inReturn=c.jobs.find(j=>j.end===e&&!received(e));
 
     if(final)body=hero('Stage '+c.s+' closed','Both checks cleared the same build.');
     else if(!known(c.open))body=hero('Preparing stage '+c.s);
-    else if(waiting.length)body=hero(waiting.length===4?'Four jobs in parallel':waiting.length+' contract'+(waiting.length===1?'':'s')+' pending');
-    else if(v&&known(v.test)&&v.test.k==='FAIL')body=hero(known(c.fix)?'Repair requested':'Repair needed','The load test exceeded the one-second limit.');
+    else if(waiting.length)body=hero(waiting.length===4&&e.k==='OPEN'?'Four jobs in parallel':waiting.length+' contract'+(waiting.length===1?'':'s')+' pending');
+    else if(inReturn)body=hero(actor(e)+' reply in transit');
+    else if(e.k==='CONTRACT')body=hero('All contracts received');
+    else if(v&&received(v.test)&&v.test.k==='FAIL')body=hero(known(c.fix)?'Repair requested':'Repair needed','The load test exceeded the one-second limit.');
     else if(closed&&v===c.versions[1])body=hero('Ready to close','Both checks cleared the same build.');
     else if(closed&&!known(c.handoff))body=hero('Waiting for the policy','The reference build cleared both checks.');
     else if(work.length)body=hero(work.length>1?'Work in parallel':'Waiting for '+roles[work[0].r].name);
@@ -381,24 +409,25 @@ function inspectWork(e,seat){
     if(j.start.k==='FIX')body+=line('Failed build',address(j.start));
     post=j.start;
   }else if(r===1&&v){
-    const failed=known(v.test)&&v.test.k==='FAIL',done=known(v.check)&&known(v.test);
-    body=hero(failed?'Load test failed':done?'Both checks passed':'Sent for review',
+    const failed=received(v.test,1)&&v.test.k==='FAIL',done=received(v.check,1)&&received(v.test,1);
+    body=hero([v.check,v.test].includes(e)&&!received(e,1)?actor(e)+' reply in transit':failed?'Load test failed':done?'Both checks passed':'Sent for review',
       failed?'The service exceeded the request limit.':v===c.versions[1]?'The new build includes the delivered policy.':'This build uses the reference policy.');
     body+=line(address(v.e),stampKey(v.e))+checks(v);
     post=mine.findLast(x=>x.k==='BUILD'&&x.h===v.e.h);
   }else if(r===2&&known(c.handoff)){
     const used=known(c.versions[1].e);
-    body=hero(used?'Policy integrated':'Policy delivered',used?'Builder kept the policy file unchanged.':'Builder has the policy module and its tests.');
+    body=!received(c.handoff,1)?hero('Policy sent','The policy and tests are on their way to Builder.'):
+      hero(used?'Policy integrated':'Policy delivered',used?'Builder kept the policy file unchanged.':'Builder has the policy module and its tests.');
     body+=line('policy.py',button(c.handoff,c.handoff.h));
     if(used)body+=line('Integrated in',address(c.versions[1].e));
     if(used&&known(c.versions[1].test))body+=line('Load test',button(c.versions[1].test,c.versions[1].test.k));
     post=c.handoff;
   }else if((r===3||r===4)&&lastReply&&['ACCEPT','FAIL','PASS'].includes(lastReply.k)){
-    const x=lastReply,fail=x.k==='FAIL',spec=r===3,measured=fail||(!spec&&stage.sha===x.h);
+    const x=lastReply,fail=x.k==='FAIL',spec=r===3,metric=!spec&&postLatency(taskPosts.get(x));
     const build=c.versions.find(z=>z.e.h===x.h);
     body=hero(spec?'Requirements met':fail?'Load test failed':'Load test passed',
-      spec?'Verifier checked this revision against the stage requirements.':measured?'':'No latency figure was recorded for this build.');
-    if(measured)body+=measure(stage,fail);
+      spec?'Verifier checked this revision against the stage requirements.':'');
+    if(metric||fail||!spec&&stage.sha===x.h)body+=measure(metric||stage,fail);
     body+=line(address(x),stampKey(x));
     if(fail&&c.fix&&c.fix.i>idx)tail=packetLink(c.fix,1,'FIX');
     if(spec&&build){
@@ -433,21 +462,20 @@ function inspectWork(e,seat){
     ${stationHistory(r,mine)}
   </div>`;
 }
-actions.trace=()=>{
-  const c=cycle(),rows=c.events.filter(e=>seat<0||e.r===seat);
-  modal('Stage '+c.s+' / '+(seat<0?'All stations':roles[seat].name)+' / '+rows.length+' records',
-    `<p>Git rows show commit subjects. Other rows summarize the archive. Routes follow the role contracts. Select a record to visit its moment in the run.</p>`+
-    rows.map(e=>(e===rows.find(x=>x.i>idx)?'<p class="meta">Later in the recording</p>':'')+traceRow(e)).join(''),'trace');
-};
-actions.ledger=()=>{
-  const entries=ledgers().reverse(),c=cycle(),latest=entries[0];
-  modal('Conductor / ledger-'+c.s+'.md',`<h2>${entries.length} recorded revisions</h2>
-    <p>Selected lines from each commit through ${stamp(clock)} UTC. Long commit IDs are shortened.</p>`+
-    (latest?stages[c.s-1].req.map((a,i)=>`<div class="checkline"><code>${latest.book.checks.includes(i)?'✓':'□'}</code><span>${excerpt(a)}</span></div>`).join(''):'')+
-    entries.map(b=>`<section class="entry" data-pin="entry-${b.h}"><button class="jump" data-go="${b.i}"><b>${b.t} · ${b.h}</b><span>Go to revision ↗</span></button>
-    <p>${excerpt(b.book.entry)}</p><small>Expected next record</small><p>${esc(b.book.wait)}</p>
-    <code>${esc(b.book.outcome)} · ${b.book.fixes} repairs · ${b.book.checks.length} checked</code></section>`).join(''),'ledger');
-};
+function showRecords(id,r){
+  pause();
+  closeLetter();dismissParcel();
+  if($('traceReader'))closePatch();
+  document.querySelector('#detail [data-close-version]')?.click();
+  if($('modal').open)$('modal').close();
+  seat=r;mode='floor';render();
+  const section=$(id);
+  if(section){section.open=true;section.closest('#detail').scrollTop=0}
+  if(innerWidth<=800)$('detail').scrollIntoView({block:'start'});
+  keep();
+}
+actions.trace=()=>showRecords('evidence',seat<0?Math.max(0,log[idx].r):seat);
+actions.ledger=()=>showRecords('requirements',0);
 
 // Run 08 · reviewed agent-history.bundle 39bfa87345d3 · git diff -U1 against each parent.
 // A copy means every file matches the previous stage’s Git blob at the same relative path.

@@ -2,7 +2,7 @@
 let parcel=null;
 const previewState=()=>parcel?{c:parcel.e.i+'.'+parcel.to}:{};
 function settle(el){
-  if(!motionOK()||!el?.animate)return;
+  if(scrubbing||!motionOK()||!el?.animate)return;
   el.arrival?.cancel();
   el.arrival=el.animate([{opacity:.56,transform:'translateY(2px)'},{opacity:1,transform:'translateY(0)'}],
     {duration:210,easing:'cubic-bezier(.22,.61,.36,1)'});
@@ -43,7 +43,7 @@ function packetBody(e,to,job){
   const source=job?e:cycle().jobs.find(j=>j.end===e)?.start;
   const msg=(x,label)=>x&&known(x)&&taskPosts.has(x)?`<button data-post="${x.i}" aria-expanded="false">${label}</button>`:'';
   const description=a?a.brief:receiptText(e);
-  const name=a?a.title:{ACCEPT:'Requirements met',PASS:'Load test passed',FAIL:'Load test failed',CONTRACT:'Terms returned',BUILD:'Build submitted',HANDOFF:'Policy delivered',CLOSE:'Stage closed',FIX:'Repair requested',NUDGED:'Reminder sent'}[e.k]||outcome(e);
+  const name=a?a.title:{ACCEPT:'Requirements met',PASS:'Load test passed',FAIL:'Load test failed',CONTRACT:'Terms sent',BUILD:'Build submitted',HANDOFF:'Policy sent',CLOSE:'Stage closed',FIX:'Repair requested',NUDGED:'Reminder sent'}[e.k]||outcome(e);
   const lead=a?msg(e,e.k==='OPEN'?'Brief':outcome(e)+' message'):msg(e,'Message');
   const other=job?msg(answer,'Read reply'):msg(source,'Request');
   return `<h3>${esc(name)}</h3>
@@ -78,7 +78,7 @@ function paintParcel(){
   }
   box.hidden=!parcel;
   syncInspector();
-  refreshActivity();
+  if(parcel&&!scrubbing&&$('stationSheet').childElementCount)refreshActivity();
   if(!parcel){box.source='';return}
   const {e,to,from,job}=parcel;
   const linked=job||cycle().jobs.find(j=>j.end===e&&j.r===from);

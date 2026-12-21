@@ -70,7 +70,8 @@ async function test() {
     await page.click('#ledger [data-job="5"]');
     assert.match(await page.innerText('#activity'),/Builder activity/);
     await page.click('#packagePreview [data-post="2"]');
-    assert.ok(await page.locator('.chapter').count()>5);
+    assert.ok(await page.locator('#taskMessage .briefFacts dd').count()>0);
+    assert.equal(await page.locator('#taskMessage .chapter').count(),0);
     assert.match(await page.innerText('#taskMessage .letterSummary'),/Builder/);
     await page.keyboard.press('Escape');
     assert.equal(await page.evaluate(()=>clock),7565);
@@ -128,11 +129,15 @@ async function test() {
     const deliveries=await page.evaluate(()=>{
       const jobs=transfers.filter(p=>p.job),times=jobs.map(p=>p.arrival);
       for(const t of times){
-        for(const step of [-.01,.01]){
+        for(const step of [-.01,.01,-.01]){
           seek(t+step);
           const p=jobs.find(p=>p.arrival===t),r=p.to;
           const station=document.querySelector('.machine[data-seat="'+r+'"]');
           const active=step>0;
+          if(r===1&&(p.smoke?.length!==10||p.smoke.some(el=>(el.style.visibility==='hidden')===active)))
+            throw Error('Wrong stack state at '+clock);
+          if(r===2&&(p.pistons?.length!==3||!!p.pistons[0][0].style.translate!==active))
+            throw Error('Wrong cylinder state at '+clock);
           if(p.visible===active||(p.belt.style.visibility==='hidden')!==active||
             station.classList.contains('working')!==active||
             (completed(p.job)>0)!==active||(+p.unit.style.getPropertyValue('--load')>0)!==active)
@@ -142,8 +147,20 @@ async function test() {
       return times.length;
     });
     assert.equal(deliveries,4);
+    // Return to the same time from another station. Check the ledger against the archive.
+    await page.evaluate(()=>{go(3,0);seek(7607)});
+    await page.click('#ledger [data-seat="4"]');
+    await page.click('#inspectorBack');
+    assert.deepEqual(await page.evaluate(()=>[seat,clock]),[0,7607]);
+    assert.equal(await page.locator('.criterion.ledgerDone').count(),0);
+    await page.evaluate(()=>go(22,0));
+    assert.equal(await page.locator('.criterion.ledgerDone').count(),13);
     await page.evaluate(()=>{go(3,0);seek(7607)});
     const row='#ledger [data-arrival="3"]';
+    assert.equal(await page.innerText(row+' .incomingReply'),'On the way');
+    assert.equal(await page.locator(row+' svg').count(),0);
+    assert.match(await page.innerText('.paperBody h3'),/4 contracts pending/);
+    await page.evaluate(()=>seek(7614));
     assert.equal(await page.innerText(row+' .outcomeLink'),'Completed');
     assert.equal(await page.locator(row+' svg').count(),1);
     assert.match(await page.getAttribute(row+' [data-bar]','style'),/scaleX\(1\)/);
@@ -152,7 +169,7 @@ async function test() {
     assert.equal(await page.isVisible('#modal'),false);
     await page.keyboard.press('Escape');
     await page.locator('.drawing').click({position:{x:88,y:18}});
-    assert.deepEqual(await page.evaluate(()=>[seat,clock,$('detail').hidden]),[-1,7607,true]);
+    assert.deepEqual(await page.evaluate(()=>[seat,clock,$('detail').hidden]),[-1,7614,true]);
     await page.evaluate(()=>go(4,1));
     await page.click('.paperBody [data-patch]');
     await page.waitForSelector('#detail #traceReader .renderedFile h4');
@@ -173,6 +190,14 @@ async function test() {
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('#taskMessage').count(),0);
     assert(await page.isVisible('#packagePreview'));
+    await page.evaluate(()=>{restore('#e=96&t=22345&v=floor&r=3&c=96.1&m=96.94');render()});
+    await page.click('#rawPost summary');
+    for(const id of [98,96]){
+      await page.click('[data-decision="'+id+'"]');
+      assert.deepEqual(await page.evaluate(()=>[idx,parcel.to,$('rawPost').open]),[id,1,true]);
+      assert.equal(await page.isVisible('#taskMessage .letterText'),false);
+    }
+    await page.keyboard.press('Escape');
     const pairings=await page.evaluate(()=>{
       const pairs=[];
       for(const e of log.filter(e=>e.k==='BUILD')){
@@ -203,6 +228,27 @@ async function test() {
       assert.equal(await page.evaluate(()=>parcel.e.i),id);
     }
     await page.click('#closeParcel');
+    // Only the original layout needs the three-way crossing. Geometry must survive a reverse seek.
+    for(const layout of ['split','original']){
+      const count=await page.evaluate(layout=>{
+        restore('#e=56&t=15621&v=floor&q=414,158,275,0,480&l='+layout);render();
+        const pose=()=>transfers.filter(p=>p.visible).map(p=>[p.to,p.anchor]);
+        const before=pose();seek(15614);seek(15621);
+        if(JSON.stringify(before)!==JSON.stringify(pose()))throw Error('Position changed after a seek');
+        return before.length;
+      },layout);
+      assert.equal(count,layout==='split'?1:3);
+    }
+    await page.evaluate(()=>{restore('#e=2&t=7565&v=floor&r=0');render()});
+    const scrub=await page.locator('#time').boundingBox(),y=scrub.y+scrub.height/2;
+    await page.click('#play');
+    for(const playing of [true,false]){
+      await page.mouse.move(scrub.x+.40*scrub.width,y);await page.mouse.down();
+      await page.mouse.move(scrub.x+.82*scrub.width,y,{steps:3});
+      await page.mouse.move(scrub.x+.05*scrub.width,y,{steps:5});await page.mouse.up();
+      assert.equal(await page.evaluate(()=>!!run),playing);
+      await page.evaluate(()=>pause());
+    }
     await page.evaluate(()=>go(2,0));
     if(/^https?:/.test(base)){
       await page.waitForFunction(()=>desk?.against());

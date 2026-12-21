@@ -938,6 +938,17 @@ body.split{background:var(--fog)}
 #detail #activity .feedLetter:hover{background:var(--fog);text-decoration:none}
 #activity .feedLetter>span:last-child{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
 @media(max-width:800px){#activity .feedStream{max-height:260px}}
+#activity .feedStream details[open]>summary{color:var(--ink)}
+#activity .feedStream details[data-call]:not([open])>summary{font-family:Sans}
+#activity .feedStream details[data-call]>summary.feedCall{padding:6px 0;color:var(--ink);font-size:13px}
+#activity .feedStream details[data-call]>summary code::after{content:' +';display:inline-block;color:var(--sub);margin-left:6px}
+#activity .feedStream details[data-call][open]>summary code::after{content:'−'}
+#activity .feedStream details[data-call]>summary:hover{background:var(--fog)}
+#activity .feedStream details:not([data-call])>details{margin-left:7px;padding-left:6px;border-left:1px solid var(--rim)}
+#activity .feedStream .recordedCall{border-left:2px solid var(--accent);padding:4px 5px 5px 10px;font:12px/1.5 Sans;margin-bottom:6px}
+#activity .feedStream .recordedCall>div{display:flex;justify-content:space-between;align-items:baseline;gap:3px}
+#activity .feedStream .recordedCall>code{display:block;overflow-wrap:anywhere;color:var(--ink);padding:4px 0}
+#detail #activity .recordedCall button{font:12px Bold;margin-top:5px}
 
 /* Keep the floor visible. The inspector owns reading, even with a file open. */
 @media(min-width:801px){
@@ -1056,3 +1067,109 @@ body.split{background:var(--fog)}
 #factory .cargo .parcel-label.short > :is(rect + rect,text:not(:last-child)){display:none}
 #factory .cargo .parcel-label.short > text:last-child{transform:translateX(-16.5px)}
 #factory .cargo .parcel-label.short > rect:first-of-type{transform:scaleX(var(--short-scale))}
+/* The dark reply treatment belongs to the ticket, never to the whole note. */
+#art #factory .cargo.tracked .previewNote > rect.transitCard{fill:var(--paper);stroke:var(--ink)}
+#art #factory .cargo.tracked .parcel-label > rect:first-of-type{fill:var(--ink);stroke:var(--ink)}
+
+#paneGrip{display:none}
+@media(min-width:801px){
+  body:not(.embedded) #app:not(.clean) #main{
+    position:relative;grid-template-columns:minmax(0,1fr) var(--paneWidth,clamp(304px,29vw,560px));
+    --paneMotion:240ms cubic-bezier(.25,.77,.25,1)
+  }
+  body:not(.embedded) #app:not(.clean) #main.wide{grid-template-columns:minmax(0,1fr) 0px}
+  #app:not(.clean) #main.sizingPane{cursor:col-resize;user-select:none}
+  body:not(.embedded,.placing) #app:not(.clean) #main:not(.wide) #paneGrip{
+    display:grid;place-items:center;position:absolute;grid-column:2;grid-row:1;
+    top:0;bottom:0;left:-7px;width:15px;cursor:col-resize;touch-action:none;
+    user-select:none;z-index:3;outline-offset:-2px
+  }
+  #paneGrip::before{content:"";width:3px;height:34px;background:var(--sub);border-radius:2px}
+  #paneGrip:is(:hover,:focus-visible)::before,.sizingPane #paneGrip::before{background:var(--accent);height:54px}
+}
+@media(min-width:801px) and (prefers-reduced-motion:no-preference){
+  body:not(.embedded) #app:not(.clean) #main.paneSlide:not(.sizingPane){
+    overflow:clip;transition:grid-template-columns var(--paneMotion)
+  }
+  #app:not(.clean) #main.paneSlide #art{transition:padding-right var(--paneMotion)}
+  #app:not(.clean) #main.paneSlide #detail{
+    width:var(--paneWidth);box-sizing:border-box;justify-self:start;transition:opacity 160ms ease
+  }
+  #app:not(.clean) #main.paneSlide #detail[hidden]{
+    display:block!important;opacity:0;pointer-events:none;transition-duration:110ms
+  }
+  @starting-style{#app:not(.clean) #main.paneSlide #detail{opacity:0}}
+}
+#detail #taskMessage .briefFacts{
+  display:grid;
+  grid-template-columns:minmax(0,auto) minmax(0,1fr);
+  gap:8px 14px;
+  margin:10px 0 14px;
+  font:14px/1.4 Sans;
+  overflow-wrap:anywhere
+}
+#detail #taskMessage .briefFacts dt{font:13px/1.5 Sans;color:var(--sub)}
+#detail #taskMessage .briefFacts dd{margin:0}
+#detail #taskMessage .briefFacts dd:first-of-type{font-family:Bold}
+/* The history button is accessible from the header, even in a long trace. */
+#detail .sheet{position:relative}
+#detail .sheet>.row:first-child{min-height:40px}
+#detail .sheet>.row:first-child h2{font-size:clamp(25px,2.05vw,36px)}
+#detail .incomingReply{font:13px Bold;white-space:nowrap}
+#detail .ledgerRow.returning .workmeter i{background:var(--accent)}
+#detail .ledgerLine i{display:grid;place-items:center}
+#detail .ledgerDone .ledgerLine i{border:0}
+#detail .ledgerRow.justDone .ledgerLine i,#detail .criterion.justDone summary span{animation:checkMark .45s ease-out}
+#detail .criterion summary{display:flex;align-items:baseline;justify-content:flex-start;gap:10px;cursor:pointer;padding:8px 0;font:14px/1.32 Sans;text-align:left}
+#detail .criterion{border-top:1px solid var(--rim)}
+#detail .criterion summary span{flex:none;align-self:center;width:15px;height:15px;display:grid;place-items:center;border:1px solid var(--rim)}
+#detail .criterion.ledgerDone summary span{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+#detail .criterion summary span svg{width:13px;height:13px}
+#detail .criterion summary::after{content:'+';margin-left:auto;color:var(--sub)}
+#detail .criterion[open] summary::after{content:'−'}
+#detail .criterion p{margin:0 5px 11px 25px;font:14px/1.52 Sans;color:var(--sub)}
+.ledgerVersion{display:flex;justify-content:space-between;gap:8px;font:12px var(--mono);color:var(--sub);padding-bottom:8px}
+#detail .sheet #evidence{border:none;margin:0}
+#detail #evidence:not([open]){height:0}
+#detail #evidence:not([open])>summary{position:absolute;right:35px;top:1px;min-height:30px}
+#detail #evidence:not([open])>summary .eventBack,
+#detail #evidence>summary::after,#detail #evidence .pastEntry>summary::after{display:none}
+#detail .sheet:has(>#evidence[open])>:is(.paperBody,.sheetActions,#activity),
+#detail .sheet:has(#requirements[open])>:is(.sheetActions,#activity){display:none!important}
+#detail #evidence[open]>summary{padding:12px 0;display:flex;justify-content:space-between;border-bottom:1px solid var(--ink)}
+#detail #evidence>summary .eventCount{font:13px Sans;color:var(--sub)}
+#detail #evidence>summary:hover .eventCount{color:var(--ink)}
+#detail #evidence .pastEntry{position:relative;border:0}
+#detail #evidence .archiveBody>:is(div.pastEntry,.pastRecord){display:grid;align-items:baseline;grid-template-columns:65px 1fr;column-gap:7px;border-bottom:1px solid var(--rim)}
+#detail .pastRecord .pastEntry{min-width:0}
+#detail #evidence .pastEntry>summary,#detail #evidence .eventPost{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap;width:100%;padding:13px 0;font:14px/1.3 Sans;text-align:left}
+#detail #evidence .pastEntry>summary span,#detail #evidence .eventPost span{margin-left:auto;color:var(--sub);font:12px/1.25 Sans}
+#detail #evidence .goTime{font:12px/1.4 var(--mono);color:var(--sub);padding:10px 0;text-align:left}
+#detail #evidence .goTime:hover{color:var(--ink);text-decoration:underline}
+#detail #evidence .traceSubject{margin-top:0;font:14px/1.45 Sans}
+#detail #evidence .pastEntry .traceFiles{margin:0 0 8px}
+#detail #evidence .pastEntry .tracePath{display:flex;gap:4px;flex-wrap:wrap}
+#detail #evidence .pastEntry .tracePath code{overflow-wrap:anywhere;white-space:normal}
+#detail #evidence .pastEntry .tracePath code:last-of-type{margin-left:auto}
+#detail #inspectorBack{display:block;position:sticky;top:0;margin:0 0 10px;padding:7px 0 10px;width:100%;background:var(--paper);font:14px Bold;text-align:left;border-bottom:1px solid var(--rim);z-index:3}
+#detail #inspectorBack:not([hidden])~#stationSheet{height:calc(100% - 46px)}
+#detail:has(#taskMessage) #inspectorBack,#detail:has(.traceVersion) #inspectorBack{display:none}
+#detail .letterTop [data-dismiss]{padding:1px 5px 1px 0}
+#detail #taskMessage .letterTop b{font-size:16px}
+#detail .sheet #ledger .ledgerLine{grid-template-columns:15px minmax(59px,auto) minmax(0,1fr) auto}
+#detail .sheet #ledger .ledgerLine .rowTask{text-wrap:balance;line-height:1.4}
+@media(min-width:801px){
+  #detail .sheet:has(#requirements[open]){height:auto}
+  #detail .sheet:has(>#evidence[open]){height:auto}
+}
+@media(prefers-reduced-motion:reduce){#detail .criterion.justDone summary span,#detail .ledgerRow.justDone .ledgerLine i{animation:none}}
+
+/* Keep the original and the review controls together, including on the scrolling phone page. */
+#detail #taskMessage .letterTop:has(>.decisions){flex-wrap:wrap;padding-bottom:0;margin-bottom:0;border-bottom:0}
+#detail #taskMessage .letterTop>.decisions{flex-basis:100%;margin:0;border-bottom:0}
+#detail #taskMessage #rawPost[open]+.letterText{display:none}
+@media(max-width:800px){#detail:has(#taskMessage .decisions){overflow:visible}}
+/* Keep the bed in world coordinates, including the bevel at each fork. */
+#tracks .loopBed{filter:drop-shadow(0 1.5px 0 var(--rim)) drop-shadow(0 1px 0 var(--ink))}
+#tracks .loopBed [stroke-dasharray]{stroke:color-mix(in srgb,var(--ink) 12%,var(--paper))}
+#tracks .loopBed [stroke="var(--shade)"]{stroke:var(--rim)}

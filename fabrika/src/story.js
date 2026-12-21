@@ -6,7 +6,7 @@ function headline(e){
   const current=currentBuild();
   return {
     OPEN:'Conductor assigns the work',
-    CONTRACT:actor(e)+' sets its terms',HANDOFF:'Optimizer delivers the policy',
+    CONTRACT:actor(e)+' sets its terms',HANDOFF:'Optimizer sends the policy',
     BUILD:e.i===current?.e.i?'One build, two checks':'Builder adds the repair note',
     ACCEPT:'Spec passed. Load test pending.',
     FAIL:'Load test exceeds 1 second',FIX:'Conductor sends it back',
@@ -88,7 +88,7 @@ function storyFocus(){
   $('waiting').innerHTML=job?
     `<button class="response" data-go="${job.end.i}"><span>${esc(roles[job.from].name)} → ${esc(roles[seat].name)}</span>
       <code>Jump to reply · ${esc(job.end.t)} →</code></button>`:
-    `<button class="response" data-action="trace">${esc(roles[seat].name)} · Stage trace ↗</button>`;
+    `<button class="response" data-action="trace">${esc(roles[seat].name)} · History</button>`;
 }
 window.addEventListener('DOMContentLoaded',()=>{
   const previousRender=hooks.render,main=$('main');
@@ -132,6 +132,15 @@ function storyTime(e){
   const next=log[e.i+1];if(!next)return 0;
   const dt=next.time-e.time;
   if(!dt)return e.book?3.8:2.4;
+  if(pairedPlan()){
+    // Keep brief gate crossings legible at story speed. Real-time speeds
+    // always use the original time axis, including tied records.
+    if(e.k==='OPEN')return dt>30?17:4;
+    // A ledger entry can follow OPEN before the four parcels leave.
+    if(log[e.i-1]?.k==='OPEN'&&e.k==='COMMIT')return 12;
+    if(e.k==='CONTRACT')return clamp(dt/54,7,13);
+    if(routes(e).length)return clamp(dt/54,9.5,22);
+  }
   if(e.k==='OPEN')return 12;
   return clamp(dt/54,['ACCEPT','FAIL','PASS','FIX','BUILD','OPEN','HANDOFF'].includes(e.k)?8:5,22);
 }
@@ -185,7 +194,7 @@ function recordNotice(e){
     else if(taskPosts.has(e))readTaskPost(e,{e,to:0});
     else actions.trace();
   };
-  if(motionOK())spot.animate([{opacity:.1,transform:'translateY(4px)'},{opacity:1,transform:'none'}],{duration:260,easing:'ease-out'});
+  if(!scrubbing&&motionOK())spot.animate([{opacity:.1,transform:'translateY(4px)'},{opacity:1,transform:'none'}],{duration:260,easing:'ease-out'});
   if(run)storyNoticeTimer=setTimeout(()=>{
     if(!run||spot.matches(':focus-within,:hover')||!spot.isConnected||spot.dataset.record!==String(e.i))return;
     if(!motionOK())return hide();

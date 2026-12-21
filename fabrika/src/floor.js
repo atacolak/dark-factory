@@ -143,7 +143,7 @@ function crossing([l,t,r,b],segments){
 // Resolve both kinds of labels in the same plane. Retain the chosen side until
 // a belt, a roof or a viewport edge forces a change, including across redraws.
 const mapSlots=new Map();
-function placeLabel(key,anchor,w,h,layout,used){
+function placeLabel(key,anchor,w,h,layout,used,previous,compact=false){
   const {bounds,onTrack,scale}=layout;
   const x=(anchor[0]+anchor[2])/2,y=(anchor[1]+anchor[3])/2;
   if(!intersects(anchor,bounds)||w>bounds[2]-bounds[0]||h>bounds[3]-bounds[1])return;
@@ -159,13 +159,46 @@ function placeLabel(key,anchor,w,h,layout,used){
     if(used.some(b=>intersects(b,rect))||onTrack(rect))return;
     return rect;
   };
+  // Follow the previous projected offset during a continuous movement. Slide
+  // around an obstruction before switching sides. A seek starts a fresh fit.
+  let px,py;
+  const step=previous?Math.hypot(x-previous.x,y-previous.y)*scale:Infinity;
+  if(step<32&&Math.abs(w/previous.w-1)<.25){
+    px=x+(previous.left+previous.w/2-previous.x)*w/previous.w;
+    py=y+(previous.top-previous.y)*w/previous.w+h/2;
+    // At the door the box slides under its housing. Hold the label on clear
+    // ground while it fades instead of flipping it over the station roof.
+    if(previous.landing){
+      const parked=check(previous.left+w/2,previous.top+h/2);
+      if(parked)return parked;
+    }
+    const extent=Math.hypot(x-px,y-py)/Math.max(dx,dy);
+    if(extent<2.25){
+      // Ease a stretched leader back towards the crate as the belt moves.
+      if(extent>1.2&&step){
+        const pull=Math.min(.12,step*.025);
+        const closer=check(px+(x-px)*pull,py+(y-py)*pull);
+        if(closer)return closer;
+      }
+      const box=check(px,py);
+      if(box)return box;
+      for(const distance of [4,9,17,27]){
+        const a=distance/scale;
+        const signX=x<px?-1:1,signY=y<py?-1:1;
+        for(const [u,v] of [[0,signY],[signX,0],[0,-signY],[-signX,0],[signX,signY],[-signX,-signY],[-signX,signY],[signX,-signY]]){
+          const box=check(px+u*a,py+v*a);
+          if(box)return box;
+        }
+      }
+    }
+  }
   let best,side,score=Infinity;
   const old=mapSlots.get(key);
   for(const [a,b] of choices){
     const box=check(x+dx*a,y+dy*b);
     if(!box)continue;
     const dist=Math.hypot((box[0]+box[2])/2-x,(box[1]+box[3])/2-y)*scale;
-    const cost=dist+(old?Math.hypot(a-old[0],b-old[1])*60:0);
+    const cost=dist+(px!==undefined?Math.hypot(box[0]+w/2-px,box[1]+h/2-py)*scale:old?Math.hypot(a-old[0],b-old[1])*60:0);
     if(cost<score){score=cost;best=box;side=[a,b]}
   }
   if(best){mapSlots.set(key,side);return best}
@@ -178,6 +211,15 @@ function placeLabel(key,anchor,w,h,layout,used){
       const a=i*2*Math.PI/steps;
       const box=check(x+d*Math.sin(a),y+d*Math.cos(a));
       if(box)return box;
+    }
+  }
+  // A narrow gap along an edge can fall between the radial samples.
+  if(compact){
+    for(let v=bounds[1]+h/2;v<bounds[3]+4/scale;v+=5/scale){
+      for(let u=bounds[0]+w/2;u<bounds[2]+4/scale;u+=5/scale){
+        const box=check(u,v);
+        if(box)return box;
+      }
     }
   }
 }
@@ -197,13 +239,15 @@ function stationMeters(svg){
     if(job)node.classList.toggle('working',!incoming);
     let value=job?completed(job):0,due=job?elapsed(remaining(job)):'';
     if(i===0){
-      const jobs=c.jobs.filter(j=>known(j.start));
-      const answered=jobs.filter(j=>known(j.end)).length;
+      const jobs=ledgerJobs(c);
+      const answered=jobs.filter(j=>received(j.end)).length;
       if(jobs.length){value=answered/jobs.length;due=answered+'/'+jobs.length}
     }else if(!job&&c.jobs.some(j=>j.r===i&&known(j.end)))value=1;
     const hot=node.matches(':hover,:focus-visible,.selected');
     const text=hot&&job&&typeof jobCaption==='function'?jobCaption(job):status;
-    const desc=cap.querySelector('.mapStatus'),val=incoming?'Incoming':text.length>20?status:text;
+    const e=log[idx],returning=i<=1&&e.r!==i&&!received(e,i);
+    const desc=cap.querySelector('.mapStatus'),val=incoming?'Incoming':returning?'Reply incoming':text.length>20?status:text;
+    if(i<=1)node.classList.toggle('alarm',lit(e)&&!returning&&(i===0||known(c.fix)));
     if(desc.textContent!==val)desc.textContent=val;
     const timer=cap.querySelector('.due');
     if(timer.textContent!==due)timer.textContent=due;
@@ -247,7 +291,7 @@ function captionLayout(svg,machines){
     let fit=small&&camera.zoom>1.55?null:placeLabel('s'+r,roof,193*z,75*z,layout,used);
     if(!fit&&intersects(roof,bounds)){
       z=0.43/scale;
-      fit=placeLabel('s'+r,roof,144*z,47*z,layout,used);
+      fit=placeLabel('s'+r,roof,144*z,47*z,layout,used,undefined,true);
       cap.classList.add('strip');
     }else cap.classList.remove('strip');
     cap._rect=fit||null;
@@ -273,15 +317,14 @@ function alignFloor(){
   const {occupied,roofs,scale,small}=svg.arrangement;
   const used=occupied.concat(roofs),show=[];
   for(const p of transfers){
-    if(!p.visible)continue;
-    const [x,y]=p.xy;
-    const next=svg.plants.find(m=>centers[+m.dataset.seat][1]>y+1)||$('ports');
+    if(!p.visible){p.previous=null;continue}
+    // Order by the point on the belt. A jump raises only the case, not its shadow.
+    const next=svg.plants.find(m=>centers[+m.dataset.seat][1]>p.depthY+1)||$('ports');
     if(p.node.depth!==next){
       const active=p.node===document.activeElement;
       svg.insertBefore(p.node,next);p.node.depth=next;
       if(active)p.node.focus({preventScroll:true});
     }
-    p.anchor=[x-20,y-33,x+20,y+12];
     used.push(p.anchor);
     show.push(p);
   }
@@ -289,22 +332,24 @@ function alignFloor(){
   for(const p of show){
     const [x,y]=p.xy,tag=p.tag;
     const detail=p.node.matches('.tracked,:hover,:focus-visible');
-    const wide=tag.querySelector(':scope > rect').width.baseVal.value;
+    const wide=p.labelWidth??=tag.querySelector(':scope > rect').width.baseVal.value;
     let z=(small?.68:clamp(scale*.99,.86,1.04))/scale;
     const id='p'+p.e.i+'-'+p.to;
-    let fit=detail&&placeLabel(id,p.anchor,224*z,68*z,svg.arrangement,used);
+    let fit=detail&&placeLabel(id,p.anchor,224*z,68*z,svg.arrangement,used,p.previous);
     const full=!!fit;
-    if(!fit)fit=placeLabel(id,p.anchor,(wide+4)*z,23*z,svg.arrangement,used);
+    if(!fit)fit=placeLabel(id,p.anchor,(wide+4)*z,23*z,svg.arrangement,used,p.previous);
     let short=false;
     if(!fit&&small&&intersects(p.anchor,svg.arrangement.bounds)){
       // Keep the action legible when there is no room for a ticket number.
       z=.65/scale;
       short=!!tag.querySelector(':scope > rect + rect');
-      fit=placeLabel(id,p.anchor,(wide+4-(short?33:0))*z,23*z,svg.arrangement,used);
+      fit=placeLabel(id,p.anchor,(wide+4-(short?33:0))*z,23*z,svg.arrangement,used,p.previous,true);
     }
     tag.classList.toggle('short',short);
     if(short)tag.style.setProperty('--short-scale',(wide-33)/wide);
     tag._rect=fit||null;
+    p.previous=fit&&{left:fit[0],top:fit[1],w:fit[2]-fit[0],landing:p.pull>.45,
+      x:(p.anchor[0]+p.anchor[2])/2,y:(p.anchor[1]+p.anchor[3])/2};
     tag.style.visibility=fit?'':'hidden';
     if(!fit){if(p.guide)p.guide.setAttribute('d','');continue}
     used.push(fit);
@@ -315,6 +360,7 @@ function alignFloor(){
       p.node.insertBefore(p.guide,tag);
     }
     stem(p.guide,fit,p.anchor,scale,x,y);
+    p.guide.style.opacity=tag.style.opacity?String(.45*Number(tag.style.opacity)):'';
     if(full&&!p.note){
       const name=p.job?operation(p.job).title:p.name;
       const route=roles[p.from].name+' → '+roles[p.to].name;

@@ -296,3 +296,68 @@ function bindCamera(){
   art.addEventListener('lostpointercapture',e=>{if(e.target===drag?.layer)end(e)});
   art.addEventListener('pointerout',e=>{if(e.pointerType==='mouse'&&!suppress&&!e.relatedTarget)end(e)});
 }
+
+
+// Keep the inspector's reading width fixed while the floor expands into its track.
+const inspectorPane=(()=>{
+  const main=$('main'),detail=$('detail'),grip=document.createElement('div');
+  grip.id='paneGrip';grip.tabIndex=0;
+  grip.setAttribute('role','separator');
+  grip.setAttribute('aria-orientation','vertical');
+  grip.setAttribute('aria-label','Inspector width');
+  grip.setAttribute('aria-controls','detail');
+  grip.title='Drag to resize · Double-click to reset';
+  main.append(grip);
+  const min=304;
+  let preferred=null,width=0,max=0,drag=null,previous,timer;
+  function size(value){
+    preferred=value;
+    const available=main.clientWidth;
+    max=Math.max(min,Math.min(860,available-390,Math.floor(available*.55)));
+    const next=clamp(Math.round(value??Math.min(560,available*.31)),min,max);
+    grip.setAttribute('aria-valuemax',max);
+    if(next===width)return;
+    width=next;
+    main.style.setProperty('--paneWidth',width+'px');
+    grip.setAttribute('aria-valuenow',width);
+    grip.setAttribute('aria-valuetext',width+' pixels');
+    if(board)hooks.render?.();
+  }
+  grip.setAttribute('aria-valuemin',min);
+  new ResizeObserver(()=>size(preferred)).observe(main);
+  grip.addEventListener('pointerdown',e=>{
+    if(e.button!==0||drag)return;
+    drag={id:e.pointerId,x:e.clientX,width};
+    grip.setPointerCapture(e.pointerId);
+    main.classList.add('sizingPane');
+  });
+  grip.addEventListener('pointermove',e=>{
+    if(drag?.id===e.pointerId)size(drag.width+drag.x-e.clientX);
+  });
+  grip.addEventListener('lostpointercapture',()=>{
+    drag=null;main.classList.remove('sizingPane');
+  });
+  grip.addEventListener('dblclick',()=>size(null));
+  // Intercept the separator's arrows before the map shortcuts.
+  window.addEventListener('keydown',e=>{
+    if(e.target!==grip||e.altKey||e.metaKey||e.ctrlKey)return;
+    const step=e.shiftKey?64:16;
+    const target={ArrowLeft:width+step,ArrowRight:width-step,Home:min,End:max,Enter:null}[e.key];
+    if(target===undefined)return;
+    e.preventDefault();e.stopImmediatePropagation();size(target);
+  },true);
+  return wide=>{
+    if(wide===previous)return;
+    if(previous===undefined)size(preferred);
+    else if(motionOK()&&matchMedia('(min-width:801px)').matches&&!$('app').classList.contains('clean')){
+      clearTimeout(timer);
+      main.classList.add('paneSlide');
+      timer=setTimeout(()=>main.classList.remove('paneSlide'),270);
+    }
+    previous=wide;
+    main.classList.toggle('wide',wide);
+    detail.hidden=wide;
+    detail.inert=wide;
+  };
+})();
+function setInspector(wide){inspectorPane(wide)}

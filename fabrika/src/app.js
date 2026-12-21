@@ -30,7 +30,7 @@ function state(){
   return new URLSearchParams({e:idx,t:Math.floor(clock),v:mode,...cameraState(),l:planName,...previewState(),...messageState(),...(exploded&&mode==='floor'?{x:1}:{}),...(seat>=0?{r:seat}:{})}).toString();
 }
 function keep(){
-  if(!onScreen)return;
+  if(!onScreen||scrubbing)return;
   const hash='#'+state()+(panel?'&p='+panel:'')+(board?'&review='+board:'');
   if(location.hash!==hash)try{history.replaceState(null,'',hash)}catch{}
   if(inDesk)desk.syncAddress(window,hash);
@@ -105,20 +105,83 @@ function measure(s,failed=false){
     <div class="meter ${failed?'red':'ok'}"><div style="width:${100*data.peak/1400}%"></div><i></i></div>
     <div class="row"><code>p99 &nbsp;${data.p99} ms</code><code>2 CPUs · 3 GB</code></div></div>`;
 }
+// Pointer scrubs borrow the clock. One update per frame and one final seek.
+// When the thumb is released, resume only if the replay was already moving.
+let scrubbing=false;
+function bindScrubber(){
+  const range=$('time');
+  let resume=false,queued=0,dirty=false;
+  const update=()=>{
+    queued=0;
+    seek(Number(range.value));
+  };
+  const finish=()=>{
+    if(!scrubbing)return;
+    const target=Number(range.value);
+    if(queued)cancelAnimationFrame(queued);
+    queued=0;scrubbing=false;
+    if(dirty){
+      const old=idx;seek(target);
+      if(idx===old)render();
+    }
+    if(resume&&clock<last&&!run)togglePlay();
+    resume=dirty=false;
+  };
+  range.addEventListener('pointerdown',ev=>{
+    if(ev.button!==0||scrubbing)return;
+    resume=!!run;
+    if(run)pause();
+    scrubbing=true;
+  });
+  range.oninput=()=>{
+    if(!scrubbing&&run)pause();
+    if(!dirty){
+      closeLetter();dismissParcel();
+      if($('traceReader'))closePatch();
+    }
+    if(!scrubbing){update();keep();return}
+    dirty=true;
+    if(!queued)queued=requestAnimationFrame(update);
+  };
+  for(const type of ['pointerup','pointercancel','blur'])window.addEventListener(type,finish);
+  range.addEventListener('change',finish);
+}
+
+
+// Posting a reply and receiving it are two different visual moments.
+// Bind both the counter and the check to the very same inlet as the box.
+function received(e,to=0){
+  if(!known(e))return false;
+  if(e.i!==idx||!pairedPlan())return true;
+  const trip=transfers.find(p=>p.e===e&&p.to===to&&!p.local);
+  return !trip||clock>=trip.arrival;
+}
+function deliveryMark(){
+  if(!pairedPlan()||mode!=='floor')return '';
+  const e=log[idx];
+  // Only the waiting recipient's panel changes at a return gate.
+  if(seat===2&&e.k==='HANDOFF')return received(e,1)?'delivered':'';
+  return (seat===0||seat===1)&&e.r!==0&&received(e,seat)?'received':'';
+}
+let delivered='';
 function drawTime(){
+  if(!scrubbing&&delivered!==deliveryMark()){
+    delivered=deliveryMark();
+    if(seat>=0&&mode==='floor'){render(true);return}
+  }
   moveTraffic();
-  $('time').value=Math.floor(clock);$('stamp').textContent=stamp(clock)+' UTC';
+  if(!scrubbing)$('time').value=Math.floor(clock);
+  $('stamp').textContent=stamp(clock)+' UTC';
   $('cursor').style.left=100*(clock-first)/(last-first)+'%';
 }
 function syncInspector(){
   const selected=mode==='floor'&&(seat>=0||!!parcel);
   const wide=mode==='floor'&&!selected;
-  $('main').classList.toggle('wide',wide);
-  $('detail').hidden=wide;
+  setInspector(wide);
   $('inspect').classList.toggle('on',selected);
   document.querySelector('[data-mode=floor]').classList.toggle('on',wide);
 }
-function render(){
+function render(arrival=false){
   if($('taskMessage')&&$('taskMessage').dataset.context!==letterContext())closeLetter();
   const e=log[idx],art=$('art');
   if(art.dataset.mode!==mode){
@@ -135,11 +198,12 @@ function render(){
   });
   if(mode==='floor'){
     if($('factory').dataset.angle!==cameraKey())$('factory').outerHTML=drawFloor();
-    showTraffic(e);paintCamera();paintParcel();planStatus();hooks.follow?.();recordNotice(e);
+    if(!arrival){showTraffic(e);paintCamera();paintParcel();planStatus();hooks.follow?.();recordNotice(e)}
   }else{parcel=null;$('packagePreview').hidden=true}
+  delivered=deliveryMark();
   const detail=$('detail'),same=detail.dataset.station===String(seat)&&detail.dataset.mode===mode;
   const scroll=same?detail.scrollTop:0;
-  const html=mode==='overview'?summary():inspectWork(e,seat);
+  const html=scrubbing||detail.hidden&&detail.source&&mode==='floor'?detail.source:mode==='overview'?summary():inspectWork(e,seat);
   if(detail.source!==html){
     if($('traceReader'))closePatch();
     const focus=detail.contains(document.activeElement)?document.activeElement.dataset:null;
@@ -152,7 +216,7 @@ function render(){
     $('traceReader')?.remove();detail.querySelector('.traceVersion')?.remove();
     $('stationSheet').innerHTML=detail.source=html;
     if(same&&detail.dataset.stage===String(e.s))for(const id of open){if($(id))$(id).open=true}
-    if(run&&last!=null&&e.i===Number(last)+1&&motionOK()){
+    if(run&&last!=null&&(arrival||e.i===Number(last)+1)&&motionOK()){
       for(const n of all('.ledgerDone[data-arrival="'+idx+'"]'))n.classList.add('justDone');
     }
     detail.dataset.event=idx;detail.dataset.stage=e.s;
@@ -160,7 +224,7 @@ function render(){
       const next=all('#detail button').find(b=>['action','seat','go'].some(k=>focus[k]!=null&&b.dataset[k]===focus[k]));
       if(next)next.focus({preventScroll:true});
     }
-    if(!scroll&&(!same||last!==String(idx)))settle(document.querySelector('#detail .paperBody'));
+    if(!scrubbing&&!scroll&&(!same||last!==String(idx)))settle(document.querySelector('#detail .paperBody'));
     detail.scrollTop=scroll;
     if(anchor){
       const after=all('#detail [data-pin]').find(n=>n.dataset.pin===anchor.dataset.pin);
@@ -265,7 +329,7 @@ function bind(){
   $('inspect').onclick=()=>{dismissParcel();mode='floor';seat=seat<0?Math.max(log[idx].r,0):-1;render()};
   $('brand').onclick=()=>{pause();mode='overview';seat=-1;render()};
   $('prev').onclick=()=>go(idx-1,seat);$('next').onclick=()=>go(idx+1,seat);
-  $('time').oninput=()=>{pause();dismissParcel();seek(+$('time').value);keep()};
+  bindScrubber();bindInspectorBack();
   hooksForFloor();bindCamera();bindLayout();bindPacketNavigation();
   $('showFailure').onclick=()=>{
     keep();try{history.pushState(null,'',location.hash)}catch{}
@@ -284,7 +348,7 @@ function bind(){
   $('x').onclick=()=>$('modal').close();
   $('progress').onclick=()=>{$('todo').hidden=!$('todo').hidden;$('progress').setAttribute('aria-expanded',String(!$('todo').hidden))};
   $('sources').onclick=()=>modal('Sources / '+VER,`<h2>Exposure · BAND Run 08</h2><p class="lead">One human dispatch, five agents and four stages. A reconstruction of the run on 21 December 2026.</p>
-    <h3>What the clock shows</h3><p>${log.length} records from the four stage ledgers, the archive summary and 52 agent commits. Activity shows 1,794 tool calls from the same room, with result times for 1,793 matches. The public view contains only tool categories, times and error flags. Packet details include 59 redacted agent messages from the separate Exposure-10 export. The clock starts at the ledger opening, which precedes the first assignment by 7 seconds. Numbers on boxes identify paired work in the replay. On the shared belt, orange boxes are requests and carbon boxes with orange tape are replies. The four assignment copies leave in sequence for readability. Movement and intake are illustrative. A recorded contract can start work inside a station without a new dispatch. Nudge times are precise to the minute. The FIX timestamp is an upper bound from Git. The final sender is unknown.</p>
+    <h3>What the clock shows</h3><p>${log.length} records from the four stage ledgers, the archive summary and 52 agent commits. Activity shows 1,794 tool calls from the same room, with result times for 1,793 matches. Select a tool to see its recorded start, result time and, when available, a public command or file name. Command arguments and output stay private. Packet details include 59 redacted agent messages from the separate Exposure-10 export. The clock starts at the ledger opening, which precedes the first assignment by 7 seconds. Numbers on boxes identify paired work in the replay. The case label identifies its contents. Orange marks work, builds and failures. Gray marks returned terms and results. The four assignment copies leave in sequence for readability. Movement and intake are illustrative. A reply leaves at its recorded time. The Conductor checks it off at the receiving gate. A recorded contract can start work inside a station without a new dispatch. Nudge times are precise to the minute. The FIX timestamp is an upper bound from Git. The final sender is unknown.</p>
     <p>The five lanes run from Conductor to Evaluator in station number order. Story playback compresses long intervals and holds short events. The timer counts down to the recorded reply and includes waiting. SPEC and LOAD carry the build number. The Conductor’s ledger can lag behind the reply until its next commit. The belts show selected handoffs from the role contracts. Travel times are illustrative. Station progress runs from intake to the recorded reply. The recorded times come from the archive. Pale ticks indicate commits and dark ticks indicate records. The accent marks activity, the failed check and the repair. Select a station for its trace or a package to inspect its destination. Ledger excerpts are selected from the recorded Git revisions.</p>
     <h3>What can be verified</h3><p>All four closing trees match the archived stage folders. Policy files match their handoffs. Every performance number here comes from the team’s Evaluator. Official scores are unknown.</p>
     <p><code>factory5 · archive ${DATA.archive} · band-run8-2026-12-21<br>README.md · agent-history.bundle · ledger-1…4.md</code></p>
@@ -340,4 +404,48 @@ function pauseBeforeHash(){
   const replay=new URLSearchParams(h.slice(1)).get('play');
   if(replay==='repair'||replay==='run')replayAt(replay==='repair'?intro.i:0);
   else if(replay==='resume'&&!panel&&!run)togglePlay();
+}
+
+// Inspector-only back navigation uses the same shareable state as the replay.
+// Navigation on the floor, a stage change or a scrub starts a new trail.
+function bindInspectorBack(){
+  const detail=$('detail'),back=document.createElement('button'),stack=[];
+  back.id='inspectorBack';back.hidden=true;back.textContent='← Back';
+  detail.prepend(back);
+  const reset=()=>{stack.length=0;back.hidden=true};
+  document.addEventListener('click',ev=>{
+    if(!detail.contains(ev.target)){
+      if(ev.target.closest('.drawing,#modes,#stagebar,#laneNames,#showFailure,.shipping'))reset();
+      return;
+    }
+    if(ev.target.closest('.dismissSheet'))return reset();
+    const b=ev.target.closest('[data-job],[data-seat],[data-go],[data-decision],[data-call-start]');
+    if(!b||b.disabled||b.closest('#traceReader'))return;
+    stack.push({hash:state(),t:clock,phase:progress,scroll:detail.scrollTop,events:$('evidence')?.open,
+      raw:$('rawPost')?.open,expanded:parcel?.expanded,feed:detail.querySelector('.feedStream')?.scrollTop});
+    if(stack.length>40)stack.shift();
+    back.hidden=false;
+  },true);
+  for(const ev of ['popstate','hashchange'])window.addEventListener(ev,reset);
+  $('time').addEventListener('input',reset);
+  back.onclick=()=>{
+    const s=stack.pop();if(!s)return;
+    pause();closeLetter();
+    if($('traceReader'))closePatch();
+    restore(s.hash);clock=s.t;progress=s.phase;
+    back.hidden=!stack.length;
+    render();
+    if($('evidence'))$('evidence').open=!!s.events;
+    if(s.expanded&&parcel)expandTask(true);
+    if($('rawPost'))$('rawPost').open=!!s.raw;
+    if(detail.querySelector('.feedStream'))detail.querySelector('.feedStream').scrollTop=s.feed||0;
+    detail.scrollTop=s.scroll;
+    keep();
+  };
+  detail.addEventListener('click',ev=>{
+    if(!ev.target.closest('#evidence>summary,#requirements>summary'))return;
+    pause();
+    if($('taskMessage')){closeLetter();keep()}
+    detail.scrollTop=0;
+  });
 }

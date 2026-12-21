@@ -154,21 +154,10 @@ function cargo(route,i){
   const tag=emitted&&e.k==='CONTRACT'?'TERMS':e.k==='FAIL'?'× FAIL':e.k==='PASS'?'✓ PASS':e.k==='ACCEPT'?'✓ SPEC':payload;
   const width=tag.length*8.2+13+(ticket?33:0);
   const color=emitted?'var(--ink)':'var(--accent)';
-  const at=(x,y,z)=>{x*=1.17*nearX();y*=1.17*nearY();return plane(x-y,x+y,(emitted?.86:1.17)*z)};
-  const poly=(...p)=>chain(p.map(v=>at(...v)))+'Z';
-  const box=(z)=>[[-8,-8,z],[8,-8,z],[8,8,z],[-8,8,z]];
-  const [a,b,c,d]=box(16),[,f,g,h]=box(0);
   return `<g class="cargo" data-work="${ticket}" data-output="${emitted}" data-cargo="${i}" data-pin="cargo-${e.i}-${to}" role="button" tabindex="0" aria-label="${name} to ${roles[to].name}" style="color:${color}">
 
-    <ellipse cy="6" rx="20" ry="9" fill="var(--ink)" opacity=".16"/>
-    <g stroke="var(--ink)" stroke-width="1.3">
-      <path d="${poly(d,c,g,h)}" fill="currentColor"/>
-      <path d="${poly(b,c,g,f)}" fill="color-mix(in srgb,currentColor 68%,var(--ink))"/>
-      <path d="${poly(a,b,c,d)}" fill="${emitted?`var(--ink)`:`var(--paper)`}"/>
-    </g>
-    <path d="${chain([at(-8,0,16),at(8,0,16),at(8,0,10)])}" stroke="var(--accent)" stroke-width="4.7" fill="none"/>
-    <path d="${chain([at(-5,8,10),at(2,8,10)])} ${chain([at(-5,8,6),at(0,8,6)])}" stroke="var(--paper)" stroke-width="1.8"/>
-    ${emitted?`<path d="${chain([at(-6,3,17),at(-6,-3,17),at(6,-3,17)])}" stroke="var(--paper)" fill="none" stroke-width="2.8"/>`:''}
+    <ellipse fill="var(--ink)" opacity=".16" pointer-events="none"/>
+    <g stroke="var(--ink)" stroke-width="1.3"></g>
     <circle r="22" cy="-7"  fill="transparent"/>
     <g class="parcel-label">
       <rect y="11" x="${-width/2}" width="${width}" height="19" rx="2" fill="${emitted?`var(--ink)`:`var(--paper)`}" stroke="currentColor" stroke-width="1.25"/>
@@ -278,7 +267,7 @@ function stageOutput(c=cycle()){
 }
 function setPlaying(on){
   document.body.classList.toggle('rolling',on);
-  $('play').textContent=on?'Ⅱ':'▶';$('play').setAttribute('aria-label',on?'Pause replay':'Play replay');
+  $('play').textContent=on?'Ⅱ':'▶︎';$('play').setAttribute('aria-label',on?'Pause replay':'Play replay');
 }
 function hooksForFloor(){
   $('speed').onchange=()=>{

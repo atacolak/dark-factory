@@ -116,28 +116,88 @@ function letterBlocks(lines){
   }
   return html;
 }
-function letterContent(post){
-  const lines=post.text.split('\n').slice(1);
-  if(lines[0]?.startsWith('@'))lines.shift();
-  const parts=lines.filter(l=>!/^part \d+\/\d+$|^Objective: yes$|^@Conductor$/i.test(l));
-  if(post.verb==='CONTRACT'){
-    const groups=[];
-    for(const line of parts){
-      const match=line.match(/^([A-Z][\w /(),.-]{1,54}):(?:\s+|$)(.*)/);
-      if(match)groups.push({title:match[1],lines:[match[2]]});
-      else if(groups.length)groups.at(-1).lines.push(line);
-      else if(line.trim())groups.push({title:'Terms',lines:[line]});
-    }
-    return groups.map(({title,lines})=>`<details class="chapter" ${title==='Objective'||groups.length<3?'open':''}><summary>${esc(title)}</summary>${letterBlocks(lines)}</details>`).join('');
-  }
-  if(post.verb!=='ASSIGN')return letterBlocks(parts);
-  const sections=[{title:'Working agreement',lines:[]}];
-  for(const line of parts){
-    if(/^#{1,2} /.test(line))sections.push({title:line.replace(/^#+ /,''),lines:[]});
-    else sections.at(-1).lines.push(line);
-  }
-  return sections.filter(s=>s.lines.join('').trim()).map(s=>`<details class="chapter"><summary>${esc(s.title)}</summary>${letterBlocks(s.lines)}</details>`).join('');
+// Read measurements from this post. Multiple builds in a stage have different peaks.
+function postLatency(post){
+  const match=post?.text.match(/^Latency at max volume: p50 ([\d.]+) ms, p99 ([\d.]+) ms, max ([\d.]+) ms, budget ([\d.]+) ms/m);
+  if(!match)return null;
+  const [p50,p99,peak,budget]=match.slice(1).map(Number);
+  return {p50,p99,peak,budget};
 }
+function letterContent(post,e,job){
+  const {text}=post,s=e.s;
+  const fact=(name,value)=>value?`<dt>${esc(name)}</dt><dd>${esc(value)}</dd>`:'';
+  const brief=(lead,...rows)=>`${lead?'<p>'+esc(lead)+'</p>':''}<dl class="briefFacts">${rows.join('')}</dl>`;
+  const ms=n=>n.toLocaleString('en-US',{maximumFractionDigits:2})+' ms';
+  const revision=fact('Revision',e.h);
+  const checks=[
+    'Deployment state, patch plans, access rules and restarts',
+    'Version ordering, shared upgrades, freezes and the dashboard',
+    'Dependency rules, historical queries and earlier stages',
+    'Late reports, accepted risk, failed upgrades and earlier stages'
+  ][s-1];
+  // Assignment guidance comes from the published brief and the selected mandate.
+  // No result or future contract is needed to explain the next step.
+  if(e.k==='OPEN'){
+    if(!job)return brief('Four stations work in parallel.',
+      ...roles.slice(1).map(r=>fact(r.name,contractWork[r.name][0])));
+    return brief(stages[s-1].desc,
+      fact('Send back',jobCaption(job)),
+      fact('Due',stamp(operation(job).due)+' UTC'));
+  }
+  if(e.k==='CONTRACT'){
+    if(e.r===1||e.r===2){
+      const fn=text.match(/^Interface: .*?\b(build_plan|plan_upgrades)\(snapshot/m)?.[1];
+      return brief(e.r===1?
+        'The service asks the policy for a list of upgrades. It falls back to the starting policy if the reply is late or invalid.':
+        'The policy chooses upgrades using only the current snapshot. The same inputs must produce the same plan.',
+        fact('Call',fn&&fn+'(snapshot)'),
+        fact('Return',s===1?'Deployment, package and version':'Deployment, ecosystem, package and version'),
+        e.r===1?fact('Timing','400 ms budget, 500 ms timeout'):fact('Unknown','Future releases, advisories and available slots'));
+    }
+    if(e.r===3){
+      const count=(text.match(/^[A-D]\d+:/gm)||[]).length;
+      return brief('Verifier defines '+count+' checks before reading the implementation.',
+        fact('Coverage',checks),fact('Decision','Accept or reject the exact build under review'));
+    }
+    if(e.r===4)return brief('Each day, risk left after patching adds to the quarter’s loss. Evaluator compares two policies on the same fresh workloads.',
+      fact('Risk',s===4?'Accepted exposures count as zero.':'Exploited exposures count 10× and overdue ones 5×.'),
+      fact('Time limit','1,000 ms per request at maximum load'),
+      fact('Also required','A clean audit and matching results in reference mode'));
+  }
+  if(e.k==='BUILD'){
+    const module=text.match(/^Module: ([a-f0-9]+), files unchanged/m)?.[1];
+    const correction=text.includes('incremental exposure replay');
+    return brief(correction?'Builder adds a repair note to the same revision. Exposure replay now reuses cached state.':
+      module?'Builder enabled the optimized policy and kept its files unchanged.':'Builder submitted the service with the starting policy enabled.',
+      fact('Policy',module?'Optimizer · '+module:'Reference'),
+      fact('Review','Verifier checks the spec. Evaluator tests loss and latency.'));
+  }
+  if(e.k==='ACCEPT'){
+    const total=text.match(/^Shipped checks: .*?-> (\d+\/\d+)/m)?.[1];
+    const coverage=text.match(/^Acceptance: [A-D]1\.\.[A-D](\d+) pass/m)?.[1];
+    return brief('Verifier accepted this build against the specification.',
+      fact('Test suite',total&&total+' passed'),fact('Coverage',coverage&&coverage+' checks · '+checks));
+  }
+  if(e.k==='HANDOFF'){
+    const tests=text.match(/^Interface tests: .*?-> (\d+\/\d+) passed/m)?.[1];
+    return brief('Optimizer sent the policy and its tests to Builder. They travel together in one revision.',
+      revision,fact('Interface tests',tests&&tests+' passed'),fact('Next','Enable the policy and send a build to both reviewers.'));
+  }
+  if(['PASS','FAIL','FIX'].includes(e.k)){
+    const latency=postLatency(post),fix=e.k==='FIX',pass=e.k==='PASS';
+    const sample=text.match(/^Audit: clean .*?all (\d+) held-out quarters/m)?.[1];
+    return brief(fix?'Builder must fix the slow requests and send the new build to both reviewers.':
+      pass?'The service passed the load test and consistency audit.':'The slowest request exceeded the limit in two runs.',
+      !pass?fact('Requests','POST /plans and GET /exposures'):fact('Sample',sample&&sample+' held-out quarters'),
+      latency&&fact('Slowest',ms(latency.peak)+' against a '+ms(latency.budget)+' limit'),
+      latency&&fact('99th percentile',ms(latency.p99)));
+  }
+  if(e.k==='NUDGED')return brief('Conductor followed up with '+(text.match(/^NUDGED (\w+)/m)?.[1]||'the station')+'.',
+    fact('Waiting for',text.match(/^Awaited: (.+)/m)?.[1]));
+  if(e.k==='CLOSE')return brief('Conductor closed stage '+s+'. Both reviewers cleared the same build.',revision);
+  return letterBlocks(text.split('\n').slice(2));
+}
+
 // Single reading surface for the 59 redacted messages and matched decisions.
 // Preserve which publication was opened for repeated announcements of a build.
 let queuedLetter='';
@@ -158,6 +218,7 @@ function restoreLetter(){
 function closeLetter(refocus=false){
   const node=$('taskMessage');if(!node)return;
   const b=node.opener;node.remove();
+  if(refocus&&innerWidth>800)$('detail').scrollTop=node.savedScroll;
   if(b?.isConnected){
     b.setAttribute('aria-expanded','false');
     if(refocus)b.focus({preventScroll:true});
@@ -192,24 +253,28 @@ function readTaskPost(e,context=parcel,original,opener){
   node.id='taskMessage';
   node.dataset.pin='message-'+e.i;node.dataset.event=e.i;node.dataset.context=letterContext();
   if(source)node.dataset.source=source.i;
-  node.innerHTML=`<div class="letterTop"><b>${esc(post.author)} · ${title}${e.s===cycle().s?'':' · Stage '+e.s}</b><time>${post.at.slice(0,8)}</time><button aria-label="Close message" data-dismiss>×</button></div>
-    ${decisions(e,source)}
+  node.innerHTML=`<div class="letterTop"><button aria-label="Back from message" data-dismiss>←</button><b>${esc(post.author)} · ${title}${e.s===cycle().s?'':' · Stage '+e.s}</b><time>${post.at.slice(0,8)}</time>${decisions(e,source)}</div>
     ${assignment?`<div class="letterSummary"><b>${job?who+'’s task':'Stage objective'}</b><p>${esc(summary)}</p></div>`:''}
-    <div class="letterText">${letterContent(post)}</div>
+    <div class="letterText">${letterContent(post,e,job)}</div>
     <details id="rawPost"><summary>Original message · redacted</summary><pre></pre></details>`;
-  node.querySelector('#rawPost pre').textContent=post.text;
+  const raw=node.querySelector('#rawPost');
+  raw.querySelector('pre').textContent=post.text;
+  if(node.querySelector('.decisions')){
+    raw.after(node.querySelector('.letterText'));
+    raw.ontoggle=()=>{if(raw.open&&node.isConnected)node.scrollIntoView({block:'start'})};
+  }
   node.querySelector('[data-dismiss]').onclick=()=>{closeLetter(true);keep()};
-  node.opener=opener;
+  node.opener=opener;node.savedScroll=$('detail').scrollTop;
   opener?.setAttribute('aria-expanded','true');
   const anchor=opener?.closest('.packetActions,.sheetActions,.ledgerRow,.pastEntry,#activity')||
-    (parcel?document.querySelector('#packagePreview .packetActions'):document.querySelector('.sheet .sheetActions,.sheet .paperBody'));
+    (parcel?document.querySelector('#packagePreview .packetActions'):document.querySelector('.sheet .sheetActions')||document.querySelector('.sheet .paperBody'));
   (anchor||$('stationSheet')).after(node);
   if($('detail').hidden){
     seat=Math.max(e.r,0);render();return readTaskPost(e,context,original);
   }
   const bounds=$('detail').getBoundingClientRect(),top=node.getBoundingClientRect().top;
   if(innerWidth>800){
-    if(top>bounds.bottom-155||top<bounds.top)$('detail').scrollTop+=top-bounds.top-48;
+    if(top>bounds.bottom-Math.min(node.scrollHeight+16,bounds.height-48)||top<bounds.top)$('detail').scrollTop+=top-bounds.top-26;
   }else if(top>innerHeight-240||top<0)node.scrollIntoView({block:'start'});
   if(motionOK())node.animate([{opacity:.3},{opacity:1}],{duration:170});
   keep();
@@ -223,7 +288,8 @@ $('detail').addEventListener('click',ev=>{
   if(!dest||dest.s!==source?.s||dest.h!==source.h||!taskPosts.has(dest))return;
   const raw=$('rawPost').open;
   keep();try{history.pushState(null,'',location.hash)}catch{}
-  const to=dest.k==='BUILD'&&[3,4].includes(seat)?seat:0;
+  const to=dest.k==='BUILD'&&[3,4].includes(seat)?seat:
+    parcel?.e.i===+article.dataset.event&&routes(dest).includes(parcel.to)?parcel.to:0;
   go(dest.i,dest.r);readParcel(dest.i+'.'+to);paintParcel();moveTraffic();
   readTaskPost(dest,parcel,source);
   $('rawPost').open=raw;

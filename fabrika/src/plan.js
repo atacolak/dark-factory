@@ -86,7 +86,7 @@ function planStatus(){
   $('undoMove').disabled=!undoPlan;
   $('editFloor').setAttribute('aria-pressed',String(editing));
   $('planHint').textContent=editing?pairedPlan()?'Drag a station. Its two gates stay connected to the loop.':'Drag a building or an orange joint. Changes stay in My layout on this device.':
-    pairedPlan()?'Orange carries work in. A carbon case carries the reply. Follow the same number through both gates.':planName==='lanes'?'Eight connected pairs. The outer lane separates Evaluator traffic from Verifier traffic.':
+    pairedPlan()?'A case carries work in. Its label identifies the reply. Follow the same number through both gates.':planName==='lanes'?'Eight connected pairs. The outer lane separates Evaluator traffic from Verifier traffic.':
     ['open','short'].includes(planName)?'Shortest weighted path across 120 assignments to these five sites. Based on Stage 1 handoffs.':
     'Positions and rail bends only. Recorded work stays unchanged.';
   const delta=Math.round(100*planCost({origins,bends})/planCost(originalPlan))-100;

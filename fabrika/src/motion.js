@@ -18,13 +18,56 @@ function travelTimes(p){
   const longest=paths[0]?.length||1;
   const span=Math.max(.1,stop-sent);
   // Keep a short approach and a clear dwell even on a long-running check.
-  const time=Math.min(span*(e.k==='OPEN'?.81:.78),e.k==='OPEN'?54:175);
+  const time=Math.min(span*(e.k==='OPEN'?.91:.82),e.k==='OPEN'?68:360);
   const interval=longest/(1-Math.min(.41,(paths.length-1)*.135));
   const gap=paths.length>1?(interval-longest)/(paths.length-1):0;
   p.start=sent+time*(rank*gap/interval);
   p.arrival=p.start+time*((paths[rank]?.length||longest)/interval);
   p.travelLength=paths[rank]?.length||longest;
 }
+// Chamfered, stackable case in the floor's own orthographic projection.
+// The lid and latch survive a reply. Its shell reflects the current record.
+function shapeParcel(p){
+  const ink='var(--ink)',paper='var(--paper)',accent='var(--accent)';
+  const warm=!p.reply||['BUILD','FAIL','FIX'].includes(p.e.k);
+  const shell=warm?accent:'var(--rim)';
+  const h=p.reply&&p.e.k!=='BUILD'?10.5:13;
+  const sx=nearX(),sy=nearY();
+  const point=([x,y,z])=>plane(x*sx-y*sy,x*sx+y*sy,z);
+  const face=(pts,color,stroke='none',width=.55)=>
+    `<path d="${chain(pts.map(point))}Z" fill="${color}" stroke="${stroke}" stroke-width="${width}"/>`;
+  const ring=(r,z)=>{
+    const a=r-1.15;
+    return [[-a,-r,z],[a,-r,z],[r,-a,z],[r,a,z],[a,r,z],[-a,r,z],[-r,a,z],[-r,-a,z]];
+  };
+  function layer(r,z,top,front,side){
+    const a=ring(r,z),b=ring(r,top);
+    return [2,3,4].map(i=>face([a[i],a[i+1],b[i+1],b[i]],i===4?front:side,ink,.45)).join('');
+  }
+  const label=(x,y,w,d,color)=>face([[x,y,h],[x+w,y,h],[x+w,y+d,h],[x,y+d,h]],color);
+  const latch=(x,z,w,d,color)=>face([[x,6.3,z],[x+w,6.3,z],[x+w,6.3,z+d],[x,6.3,z+d]],color);
+  const model=p.node.querySelector('g[stroke]');
+  model.setAttribute('stroke-linejoin','round');
+  model.innerHTML=layer(6.6,0,2.2,ink,ink)+face(ring(6.6,2.2),'var(--shade)',ink)
+    +layer(6.3,2.2,h-2.2,shell,`color-mix(in srgb,${shell} 67%,${ink})`)
+    +[-4.45,4].map(x=>latch(x,2.6,.45,h-5.3,ink)).join('')
+    +latch(-2.6,h/2-.95,5.2,2,'var(--shade)')+latch(-2,h/2-.55,2.9,.9,ink)
+    +layer(6.6,h-2.2,h,'var(--fog)','var(--shade)')+face(ring(6.6,h),paper,ink,.65)
+    +label(-4.2,-3.1,8.4,6.2,'var(--fog)')+label(-3.55,-2.5,4.6,.55,ink)
+    +[-3.5,-2.56,-1.25,-.35].map((x,i)=>label(x,-.7,i===1 ? .8 : .46,3,ink)).join('')
+    +label(1.3,-.55,2.35,2.35,warm?accent:ink);
+  const shadow=p.node.querySelector('ellipse');
+  shadow.setAttribute('cy',2);shadow.setAttribute('rx',13);shadow.setAttribute('ry',11*camera.tilt);
+
+  // The lid and foot have the widest outline. Compute their extents in
+  // the same projection as the faces, without forcing an SVG layout.
+  const hull=[...ring(6.6,0),...ring(6.6,h)].map(point);
+  const xs=hull.map(a=>a[0]),ys=hull.map(a=>a[1]);
+  const l=Math.min(...xs),r=Math.max(...xs),t=Math.min(...ys),b=Math.max(...ys);
+  p.crate=[(l+r)/2,(t+b)/2,(r-l)/2,(b-t)/2];
+  p.art=model;p.shadow=shadow;p.hit=p.node.querySelector('circle');
+}
+
 function setTravel(p,i){
   [p.railStart,p.railEnd]=planName==='original'?(travel[''+p.from+p.to]||[.235,.765]):[.30,.70];
   p.intake=motionOK();
@@ -39,12 +82,13 @@ function setTravel(p,i){
     for(const k of [2*i,2*i+1])$('ports').children[k]?.replaceChildren();
     return;
   }
+  shapeParcel(p);
   p.exit=railPort(p,2*i,false);
   p.entry=railPort(p,2*i+1,true);
   if(!p.entry&&!p.exit)return;
   const box=document.createElementNS(p.node.namespaceURI,'g');
   p.node.insertBefore(box,p.node.querySelector('circle'));
-  box.append(p.node.querySelector('ellipse'),...p.node.querySelectorAll(':scope > g[stroke],:scope > path'));
+  box.append(p.shadow,p.art);
   p.box=box;
   if(!pairedPlan()&&p.exit&&!p.reply)p.sibling=transfers.slice(0,i).find(q=>q.exit&&q.e===p.e&&q.from===p.from&&
     Math.hypot(q.exit.x-p.exit.x,q.exit.y-p.exit.y)<6);
@@ -169,12 +213,7 @@ function freight(t){
   if(t>1-edge)return 1-freight(1-t);
   return (t-edge/2)/(1-edge);
 }
-function atDock(p,at){
-  // A second addressee gets a smaller copy, on its own recorded route.
-  // Separate it from the main reply as they clear their respective doors.
-  const pos=pairedPlan()?freight(at):clamp((at-p.delay)/(1-p.delay),0,1);
-  if(pos>0)lightRollers(p.exit,1-pos/.13);
-  lightRollers(p.entry,(pos-(pairedPlan()?.89:.67))/.11);
+function dockPose(p,pos){
   const incoming=p.entry&&(!p.exit||pos>=.5);
   const {clip,x,y,ax,ay}=incoming?p.entry:p.exit;
   const loop=pairedPlan();
@@ -183,12 +222,25 @@ function atDock(p,at){
   const dx=px-x,dy=py-y;
   const slide=incoming?29*pull:(loop?22:9)*Math.max(0,1-pos/(loop?.04:.09));
   const u=ax*slide,v=ay*slide;
+  return {clip,dx,dy,u,v,px,py,pull,ay};
+}
+function atDock(p,at){
+  // A second addressee gets a smaller copy, on its own recorded route.
+  // Separate it from the main reply as they clear their respective doors.
+  const pos=pairedPlan()?freight(at):clamp((at-p.delay)/(1-p.delay),0,1);
+  if(pos>0)lightRollers(p.exit,1-pos/.13);
+  lightRollers(p.entry,(pos-(pairedPlan()?.89:.67))/.11);
+  p.pos=pos;
+  const loop=pairedPlan();
+  const {clip,dx,dy,u,v,px,py,pull,ay}=dockPose(p,pos);
   const show=p.copy?clamp(pos/.04,0,1):1;
-  const label=loop?1:show*clamp(1-2.2*pull,0,1);
+  p.slide=[u,v];p.pull=pull;
+  const label=show*clamp(loop?(ay<0?1.4-2.4*pull:4*(1-pull)):1-2.2*pull,0,1);
   p.node.style.pointerEvents=show?'':'none';
   p.tag.style.opacity=label;
   p.tag.style.pointerEvents=label?'':'none';
   const size=pairedPlan()?1:(p.copy?.76:1);
+  p.caseScale=size;
   p.box.setAttribute('transform',`translate(${-u},${-v}) scale(${size})`);
   clip.setAttribute('transform',`translate(${(u-dx)/size},${(v-dy)/size})`);
   p.box.style.clipPath=Math.hypot(dx,dy)<58?`url(#${clip.id})`:'';
@@ -196,75 +248,240 @@ function atDock(p,at){
   return [px,py];
 }
 
-// Only tint the existing machine faces. Keep outlines, type, the rails
-// and deck untouched, including in a rotated or exploded view.
+// Glass is a dark band capped in paper with light mullions. Light only
+// those panes, individual louvres and the existing instruments.
 function warmUnit(m){
-  const unit=m.querySelector('.unit');
+  const unit=m.querySelector('.unit'),role=+m.dataset.seat;
   unit.classList.add('motionHot');
-  for(const face of unit.querySelectorAll('[fill^="var("]')){
-    const base=face.getAttribute('fill');
-    const weight=base==='var(--ink)'?96:base==='var(--sub)'?78:base==='var(--paper)'?24:51;
-    face.style.fill=`color-mix(in srgb,var(--accent) calc(var(--load,0) * ${weight}%),${base})`;
+  const lamp=(el,prop)=>{
+    const base=el.getAttribute(prop);
+    el.style[prop]=`color-mix(in srgb,var(--accent) calc(var(--load,0) * 100%),${base})`;
+    el.classList.add('motionLamp');
+  };
+  if(role<2){
+    for(const pane of unit.querySelectorAll(':scope > path[fill="var(--sub)"]')){
+      const front=pane.previousElementSibling,cap=pane.nextElementSibling;
+      if(front?.getAttribute('fill')==='var(--ink)'&&cap?.nextElementSibling?.getAttribute('stroke')==='var(--fog)'){
+        lamp(front,'fill');lamp(pane,'fill');
+      }
+      if(role===1&&cap?.getAttribute('stroke')==='var(--fog)'){
+        for(let slat=cap;slat?.getAttribute('stroke')==='var(--fog)';slat=slat.nextElementSibling)lamp(slat,'stroke');
+      }
+    }
+    if(role===0){
+      const beacon=unit.querySelector('circle[fill="currentColor"]');
+      if(beacon)lamp(beacon,'fill');
+    }
   }
+  if(role===4)for(const el of unit.querySelectorAll('path[stroke="var(--paper)"]'))lamp(el,'stroke');
   return unit;
 }
 
-// Echo the machine's stroke along its existing footprint, even when the
-// camera hides the front. Everything is sampled from the same work interval.
-function machineStroke(p,phase){
-  const wave=Math.sin(Math.PI*phase);
-  if(p.rim){
-    p.rim.setAttribute('opacity',Math.min(1,wave*3));
-    p.rim.setAttribute('stroke-dashoffset',-phase*100);
-  }
-  if(p.roof){
-    p.roof.forEach((faces,i)=>{
-      const local=clamp((phase-i*.18)/.64,0,1);
-      const heat=phase?Math.max(.5*phase,Math.sin(Math.PI*local)):0;
-      for(const panel of faces){
-        panel.style.fill=heat>.01?`color-mix(in srgb,var(--accent) ${heat*100}%,${panel.getAttribute('fill')})`:'';
-      }
-    });
-  }
-  const el=p.device;
-  if(!el)return;
-  if(p.to===0){
-    el.style.transform=`scale(${.3+3*phase})`;
-    el.style.opacity=phase>0?1-phase:0;
-  }else{
-    const lift=p.to===1?5-12*wave:-12+24*phase;
-    el.style.transform=`translateY(${lift*vertical()}px)`;
-    el.style.opacity=Math.min(1,5*wave);
-  }
-}
 function setStroke(p,m){
   p.unit=warmUnit(m);
-  if(p.to===0)return;
-  const rim=m.querySelector('.halo').cloneNode(false);
-  rim.setAttribute('class','motionRim');
-  rim.setAttribute('pathLength','100');
-  rim.setAttribute('stroke-width','4.8');
-  rim.setAttribute('stroke-linecap','round');
-  rim.setAttribute('stroke-dasharray','42 8');
-  rim.setAttribute('opacity','0');
-  m.querySelector('.halo').after(rim);
-  p.rim=rim;
+  const tubes=[...p.unit.querySelectorAll(':scope > g[transform]')];
   if(p.to===1){
-    // Pair the three pitched panels with their visible louvres. The
-    // drawing omits the louvres when the camera looks from behind.
-    const faces=(fill,line)=>[...m.querySelectorAll(`.unit > path[fill="var(--${fill})"]`)]
-      .filter(el=>el.nextElementSibling?.getAttribute('stroke')===`var(--${line})`);
-    const panels=faces('paper','shade'),vents=faces('sub','fog');
-    if(panels.length!==3)return;
-    p.roof=panels.map((panel,i)=>vents.length===3?[panel,vents[i]]:[panel]);
-    if(nearX()<0)p.roof.reverse();
+    // Emit at the two projected chimney mouths, behind the roof when occluded.
+    p.smoke=[];
+    for(const cap of [tubes[2],tubes[5]]){
+      if(!cap)continue;
+      for(let i=0;i<5;i++){
+        const puff=document.createElementNS(cap.namespaceURI,'circle');
+        puff.setAttribute('class','motionSmoke');
+        puff.setAttribute('fill','var(--accent)');puff.setAttribute('stroke','none');
+        puff.setAttribute('pointer-events','none');
+        cap.append(puff);p.smoke.push(puff);
+      }
+    }
+  }
+  if(p.to===2&&tubes.length===21){
+    // Each cylinder has a barrel, four rings, head and cap.
+    p.pistons=[0,1,2].map(i=>tubes.slice(i*7,i*7+7));
+    if(nearX()<0)p.pistons.reverse();
+    for(const parts of p.pistons)for(const part of parts)part.classList.add('motionPiston');
   }
 }
+
+// Sample a repeating movement from the player, including Story's holds.
+// No animation timer or remembered frame to drift on pauses and seeks.
+let storyOffset=0,coordinator;
+function machineStroke(p,seconds,active){
+  if(p.smoke&&p.steaming!==active){
+    for(const el of p.smoke)el.style.visibility=active?'':'hidden';
+    p.steaming=active;
+  }
+  if(!active){
+    if(p.device)p.device.style.opacity=0;
+    if(!p.moving)return;
+    for(const group of p.pistons||[])for(const part of group){
+      part.style.translate='';
+      for(const el of part.children){el.style.scale='';el.style.fill=''}
+    }
+    p.moving=false;
+    return;
+  }
+  p.moving=true;
+  const phase=(seconds/2.4)%1;
+  p.smoke?.forEach((puff,i)=>{
+    const t=(seconds/1.85+i*.2+(i>=5 ? .11 : 0))%1;
+    const x=t*(10+6*Math.sin(5*i+4*t)),y=-(1+t*38)*vertical();
+    puff.setAttribute('cx',x);puff.setAttribute('cy',y);
+    puff.setAttribute('r',2.6+t*6.5);
+    puff.setAttribute('opacity',Math.min(1,10*t)*(1-t)**1.4*.85);
+  });
+  p.pistons?.forEach((parts,i)=>{
+    const t=(phase+1-i*.2)%1;
+    const pressure=Math.sin(Math.PI*t)**2;
+    const depth=(8+i*3)*pressure,travel=depth*vertical();
+    parts.forEach((part,k)=>{
+      const y=travel*(k>4||k===0?1:(k-1)/4);
+      part.style.translate=`0px ${y}px`;
+      if(k===0)for(const wall of part.querySelectorAll('path'))wall.style.scale=`1 ${1-depth/(29+i*9)}`;
+    });
+    parts[6].lastElementChild.style.fill=`color-mix(in srgb,var(--accent) ${100*pressure}%,var(--paper))`;
+  });
+  if(p.device){
+    p.device.style.transform=`translateY(${-10*Math.cos(2*Math.PI*phase)*vertical()}px)`;
+    p.device.style.opacity=.9;
+  }
+}
+
+// Find the blocked part of the existing projected route. Sampling the
+// drawing fraction includes bends and the door pull without a second clock.
+function jumpAcross(a,others){
+  const p=a.p;
+  const traffic=others.filter(b=>b.p.from!==p.from);
+  if(!traffic.length)return;
+  // Sample B's actual turn and gate geometry. Only the old plan is fully
+  // inside at .82. On the shared loop intake does not begin until .955.
+  p.steps??=Array.from({length:pairedPlan()?101:83},(_,i)=>{
+    const {px,py,u,v}=dockPose(p,i/100);
+    return [px-u,py-v];
+  });
+  const [cx,cy]=p.crate;
+  let lo,hi,top;
+  for(let i=0;i<p.steps.length;i++){
+    const [x,y]=p.steps[i];
+    const hit=traffic.find(b=>Math.abs(x+cx*a.s-b.p.cx)<a.w+b.w+3&&Math.abs(y+cy*a.s-b.p.cy)<a.h+b.h+3);
+    if(!hit)continue;
+    if(lo==null||i-hi>5){
+      if(hi!=null&&p.pos*100<=hi+1)break;
+      lo=i;top=Infinity;
+    }
+    hi=i;top=Math.min(top,hit.p.cy-hit.h);
+  }
+  if(lo==null)return;
+  const start=Math.max(0,(lo-1)/100),end=Math.min(1,(hi+1)/100);
+  if(p.pos<=start||p.pos>=end)return;
+  const mid=(start+end)/2,half=(end-start)/2;
+  const t=clamp((p.pos-mid)/Math.min(half,.36/storyTime(log[idx])),-1,1);
+  const pos=mid+half*clamp(t*1.5,-1,1);
+  const {px,py,u,v}=dockPose(p,pos);
+  const x=px-u+cx*a.s,y=py-v+cy*a.s;
+  a.dx+=x-p.cx;a.dy+=y-p.cy;
+  p.cx=x;p.cy=y;
+  a.rise=Math.max(32,y+a.h+12-top)*(1-t*t);
+}
+
+// Keep parallel traffic in line on the shared part of the belt. A faster
+// parcel crosses the gap in a short arc. Only its artwork leaves the belt.
+function separateParcels(){
+  const visible=[];
+  for(const p of transfers){
+    if(!p.visible){
+      if(p.raised){
+        p.art.removeAttribute('transform');p.shadow.removeAttribute('transform');
+        p.shadow.setAttribute('opacity',.16);p.raised=false;
+      }
+      p.hit?.removeAttribute('transform');
+      continue;
+    }
+    const [x,y,w,h]=p.crate,s=p.caseScale??1;
+    const [u,v]=p.slide||[0,0];
+    p.cx=p.xy[0]-u+x*s;p.cy=p.xy[1]-v+y*s;
+    visible.push({p,w:w*s,h:h*s,s,dx:0,dy:0,rise:0});
+  }
+  visible.sort((a,b)=>Number(a.p.to===0)-Number(b.p.to===0)||a.p.e.i-b.p.e.i);
+  for(const [i,a] of visible.entries()){
+    const p=a.p;
+    for(const b of visible.slice(i+1)){
+      const q=b.p;
+      if(p.from!==q.from||!p.exit||!q.exit)continue;
+      const {ax,ay,x,y}=p.exit;
+      if(Math.hypot(x-q.exit.x,y-q.exit.y)>6)continue;
+      const length=Math.hypot(ax,ay),u=ax/length,v=ay/length;
+      const dx=q.cx-p.cx,dy=q.cy-p.cy;
+      const d=dx*u+dy*v;
+      const span=Math.min((a.w+b.w+2)/Math.abs(u),(a.h+b.h+2)/Math.abs(v));
+      if(Math.abs(d)>=span||Math.abs(dx*v-dy*u)>5)continue;
+      const t=clamp(d/2,-1,1);
+      const gap=span*(p.intake?clamp(t*1.5,-1,1):d<0?-1:1)-d;
+      const room=Math.max(0,(q.cx-x)*u+(q.cy-y)*v);
+      const trail=Math.max(0,-gap-room);
+      const lead=gap+trail;
+      a.dx+=trail*u;a.dy+=trail*v;
+      b.dx+=lead*u;b.dy+=lead*v;
+      if(p.intake)b.rise=(a.h+b.h+4+span*Math.abs(v))*(1-t*t);
+    }
+  }
+  for(const a of visible){a.p.cx+=a.dx;a.p.cy+=a.dy}
+  // A returning case clears the whole group in one hop. Compute the arc
+  // from current projections, so repeat, pause and seek need no history.
+  for(const [i,a] of visible.entries()){
+    const p=a.p,earlier=visible.slice(0,i);
+    if(!p.intake||!p.box){
+      // Reduced motion uses flat spacing and never lifts the parcel.
+      for(const b of earlier.sort((a,b)=>a.p.cx-b.p.cx)){
+        if(Math.abs(p.cy-b.p.cy)>=a.h+b.h+2||Math.abs(p.cx-b.p.cx)>=a.w+b.w+2)continue;
+        const slide=b.p.cx+a.w+b.w+2-p.cx;
+        p.cx+=slide;a.dx+=slide;
+      }
+      continue;
+    }
+    if(!p.job)jumpAcross(a,earlier);
+    // Also clear a parcel already in mid-hop or a bend in a rotated view.
+    earlier.sort((a,b)=>(b.p.cy-b.rise)-(a.p.cy-a.rise));
+    for(const b of earlier){
+      if(Math.abs(p.cx-b.p.cx)>=a.w+b.w+1)continue;
+      const overlap=p.cy-a.rise-(b.p.cy-b.rise);
+      if(Math.abs(overlap)<a.h+b.h+1)a.rise+=a.h+b.h+1+overlap;
+    }
+  }
+  for(const {p,w,h,s,dx,dy,rise} of visible){
+    if(rise>4){
+      p.box.style.clipPath='';
+      p.tag.style.opacity=Math.max(+p.tag.style.opacity,Math.min(1,(rise-4)/18)*p.box.style.opacity);
+      p.tag.style.pointerEvents='';
+    }
+    p.depthY=p.cy-p.crate[1]*s;
+    p.cy-=rise;
+    // p.xy is always the rail location. The case, its hit circle and the
+    // shadow are drawn in different local coordinate systems.
+    if(dx||dy||rise||p.raised){
+      p.art.setAttribute('transform',`translate(${dx/s},${(dy-rise)/s})`);
+      p.shadow.setAttribute('transform',`translate(${dx/s},${dy/s})`);
+      p.shadow.setAttribute('opacity',.16/(1+rise/40));
+      p.raised=!!(dx||dy||rise);
+    }
+    p.hit.setAttribute('transform',`translate(${p.cx-p.xy[0]},${p.cy-p.xy[1]-p.hit.cy.baseVal.value})`);
+    p.anchor=[p.cx-w-3,p.cy-h-3,p.cx+w+3,p.cy+h+3];
+  }
+}
+
 function moveTraffic(){
   if(mode!=='floor'||!$('factory'))return;
   const loop=pairedPlan(),animate=motionOK();
   if(transfers.some(p=>p.intake!=null&&p.intake!==animate)){
     showTraffic(log[idx],true);paintParcel();storyFocus();return;
+  }
+  const seconds=pace==='story'?storyOffset+progress*storyTime(log[idx]):(clock-first)/speed;
+  for(const line of $('belts').children)line.style.strokeDashoffset=animate?-(seconds*23%26):0;
+  if(coordinator){
+    const phase=seconds/2.4%1;
+    const {signal,unit}=coordinator;
+    unit.style.setProperty('--load',1);
+    signal.style.transform=`scale(${.35+3.1*phase})`;
+    signal.style.opacity=animate?Math.min(1,phase*12)*(1-phase):0;
   }
   labels.forEach(([name,j],i)=>{
     const text=$('state'+i);
@@ -292,15 +509,15 @@ function moveTraffic(){
         if(apart<=14)p.node.style.pointerEvents='none';
       }
       p.xy=[x,y];
-      p.visible=!stopped&&p.node.style.display!=='none'&&p.box?.style.opacity!=='0';
+      p.visible=!stopped&&p.node.style.display!=='none'&&p.node.style.opacity!=='0'&&p.box?.style.opacity!=='0';
       p.node.setAttribute('transform',`translate(${x.toFixed(2)},${y.toFixed(2)})`);
     }
     if(p.unit){
       const start=local?p.e.time:p.arrival;
-      const phase=loop&&p.job?(clock<start?0:.065+.935*completed(p.job)):
-        clamp((at-.735)/.265,0,1);
-      p.unit.style.setProperty('--load',Math.min(1,phase*7));
-      if(animate)machineStroke(p,phase);
+      const processing=loop?clock>=start:at>=.735;
+      const level=loop?1:clamp((at-.735)/.075,0,1);
+      p.unit.style.setProperty('--load',processing?level:0);
+      if(animate)machineStroke(p,seconds,processing);
     }
     if(p.release)p.release.style.setProperty('--load',Math.max(0,1-progress/.16));
   }
@@ -311,9 +528,9 @@ function moveTraffic(){
       if(row.textContent!==text)row.textContent=text;
     }
   }
-  if(!editing)alignFloor();
+  if(!editing){separateParcels();alignFloor()}
   motionAudio();
-  if(typeof refreshActivity==="function")refreshActivity();
+  if(!scrubbing)refreshActivity();
 
   for(const el of all('[data-remaining]')){
     const d=log[+el.dataset.remaining].time-clock;
@@ -330,11 +547,20 @@ function moveTraffic(){
   }
 }
 function reactToRecord(e){
-  for(const old of all('.rearIntake,.motionRim,.gateHousing'))old.remove();
+  for(const old of all('.rearIntake,.motionSmoke,.gateHousing'))old.remove();
   for(const unit of all('.motionHot')){
     unit.style.removeProperty('--load');unit.classList.remove('motionHot');
-    for(const face of unit.querySelectorAll('[fill^="var("]'))face.style.fill='';
+    for(const el of unit.querySelectorAll('.motionLamp')){
+      el.style.fill='';el.style.stroke='';el.classList.remove('motionLamp');
+    }
+    for(const part of unit.querySelectorAll('.motionPiston')){
+      part.style.translate='';part.classList.remove('motionPiston');
+      for(const el of part.children){el.style.scale='';el.style.fill=''}
+    }
   }
+  storyOffset=log.slice(0,idx).reduce((t,event)=>t+storyTime(event),0);
+  coordinator=null;
+  for(const line of $('belts').children)line.style.animation='none';
   fixedGates=pairedPlan()&&!editing?installGates():null;
   transfers.forEach(setTravel);
   for(const m of all('.machine')){
@@ -349,18 +575,17 @@ function reactToRecord(e){
     if(device){
       device.removeAttribute('style');
       for(const line of device.children)line.style.strokeWidth='';
-
-      if(motionOK()){
-        device.style.animation='none';
-        device.style.opacity=0;
-        if(owner){
-          owner.device=device;
-          if(i===0)device.style.display='block';
-          else{
-            if(i===4)device.style.filter='drop-shadow(0 1px 0 var(--ink))';
-            for(const line of device.children)line.style.strokeWidth=i===1?'10':'5';
-          }
-        }
+      device.style.animation='none';
+      device.style.opacity=0;
+      if(i===0&&!editing&&(kind==='coordinate'||owner||e.r===0)){
+        coordinator={signal:device,unit:owner?.unit||warmUnit(m)};
+        device.style.color='var(--accent)';
+        device.style.display='block';
+      }else if(owner&&i>=3){
+        owner.device=device;
+        device.style.color='var(--accent)';
+        if(i===4)device.style.filter='drop-shadow(0 1px 0 var(--ink))';
+        for(const line of device.children)line.style.strokeWidth='3';
       }
     }
   }
@@ -501,12 +726,12 @@ const motionAudio=(()=>{
     const e=log[idx];
     if(pairedPlan()){
       if(launch&&['PASS','FAIL'].includes(e.k))return play(e.k);
-      if(launch&&(e.k==='ACCEPT'||e.k==='CONTRACT'||e.book?.checks.length&&e.book.checks.length>(ledgers().at(-2)?.book.checks.length||0)))return play('tick');
+      if(launch&&e.book?.checks.length&&e.book.checks.length>(ledgers().at(-2)?.book.checks.length||0))return play('tick');
       const crosses=at=>t<at&&clock>=at;
       for(const p of transfers){
         if(p.local||p.node.style.display==='none')continue;
         if(crosses(p.start)||launch&&p.start===e.time&&p.e===e)return play('out');
-        if(crosses(p.arrival))return play('in');
+        if(crosses(p.arrival))return play(p.to===0&&p.reply?'tick':'in');
       }
       if(work.some(j=>j.r===1&&crosses(intakeTime(j)+.91*(j.end.time-intakeTime(j)))))play('press');
       return;
