@@ -1,6 +1,12 @@
-# Five-seat factory: Exposure track
+# Fabrika · Five-seat factory for Exposure
 
-This repository is our submission to the Starfield × BAND Dark Factory buildathon. Five coding agents, each a seat in one Band room, built a four-stage backend service from its specs after one message from a human. Nobody wrote or edited the service code by hand.
+This repository is our submission to the Starfield × BAND Dark Factory buildathon. Five coding agents, each a seat in one Band room, built a four-stage backend service from its specs after one message from a human. The service decides which software to patch when a team has fewer maintenance slots than upgrades. Nobody wrote or edited the service code by hand.
+
+[![Fabrika replay of stage 4. The Builder sends 261871d4 down separate paths for specification checks and a load test.](docs/media/fabrika-build.png)](#when-the-two-judges-disagreed)
+
+**One build, two checks.** The Verifier accepted this build. The Evaluator found a request that took 1.3 seconds. [Follow the repair](#when-the-two-judges-disagreed) or [watch the original Band recordings](#band-recordings).
+
+*The factory views replay run8 using [Band messages](room.json), Git commits and stage ledgers. The [operations dashboard](#the-dashboard) runs inside the service the agents built.*
 
 - **Team:** Irem Oztimur and Ata ([atacolak](https://github.com/atacolak))
 - **Track:** Exposure
@@ -55,10 +61,6 @@ Seats talk to each other in the room with short records that start with a fixed 
 
 ## The submitted run
 
-The video below is the dispatch, the only human message in the run, being sent (click the image to play):
-
-[![The dispatch being sent in room Exposure-10](docs/media/run8-dispatch.jpg)](docs/media/run8-dispatch.mp4)
-
 | Stage | Closed (UTC) | Took |
 |---|---|---|
 | 1 | 03:18 | 1 h 14 min |
@@ -66,15 +68,58 @@ The video below is the dispatch, the only human message in the run, being sent (
 | 3 | 05:31 | 1 h 16 min |
 | 4 | 07:09 | 1 h 38 min |
 
-The run took 5 h 05 min from dispatch to the last `CLOSE`, and the five seats spent $7.14 in model tokens. Every stage shipped the Optimizer's policy. On its own seeds the Evaluator measured 52–72% less loss than the starting policy across all variants, and no instance was worse than the starting policy.
+The run took 5 h 05 min from dispatch to the last `CLOSE`. We estimate $7.14 in model usage across all five seats, covered by our OpenCode Go subscription ([cost breakdown](FACTORY.md)). Every stage shipped the Optimizer's policy. On its own seeds the Evaluator measured 52–72% less loss than the starting policy across all variants, and no instance was worse than the starting policy.
 
-Stage 4 shows the judges disagreeing. The shipped checks and the Verifier passed the first build. The Evaluator failed it: on a 180-day quarter at full volume, two endpoints took up to 1.3 s. The Conductor sent the evidence back to the Builder, the Builder rewrote the slow path, and the next build passed both judges with its slowest request at 443 ms. [`FACTORY.md`](FACTORY.md) section 5 has the timeline from `room.json`.
+On our [development bench](docs/bench/), run8 scored 54.0, 57.1, 65.2 and 62.3 for stages 1 through 4. These scores come from 13 quarters with our own seeds. The competition uses separate, held-out quarters.
 
-On our own development bench (13 quarters with our seeds, not the judges' held ones), run8's stage folders scored 54.0, 57.1, 65.2 and 62.3 for stages 1 to 4. The method and raw numbers are in [`docs/bench/`](docs/bench/).
+### When the two judges disagreed
 
-An earlier development room shows the seat names with what each one is doing (not the submitted run):
+At 06:12 UTC, the Verifier accepted stage 4 build `261871d4`. The shipped checks passed. At 06:26, the Evaluator failed **the same commit**. Under a 180-day workload, both `POST /plans` and `GET /exposures` crossed the one-second limit. A single late response could zero out the quarter.
 
-[![Four seats working at once in a development room](docs/media/dev-room-seats-working.jpg)](docs/media/dev-room-seats-working.mp4)
+![The two decisions on 261871d4 side by side. The slowest request took 1,300.56 ms against a 1,000 ms limit.](docs/media/fabrika-fail.png)
+
+**46 seconds later**, the Conductor sent the failure and the reproduction command back to the Builder. The Builder changed how the service updates exposures and caches past state. The next build, `3c8e37e8`, also enabled the Optimizer’s policy. Both judges approved it. The Evaluator’s slowest request on that build took **443 ms**.
+
+<details>
+<summary>Trace the repair from the Conductor’s FIX to the Evaluator’s PASS</summary>
+
+**06:27:42 UTC · Conductor → Builder**
+
+The message names the failed requests and gives the Builder a way to reproduce the failure.
+
+![The Conductor sends a FIX for the two slow requests to the Builder.](docs/media/fabrika-fix.png)
+
+**06:33:12 UTC · Builder**
+
+The Builder commits the repair. Both judges must check the new revision.
+
+![The Builder’s activity shows the commit for 3c8e37e8 and the changes to state.py.](docs/media/fabrika-builder.png)
+
+**07:07:51 UTC · Evaluator → Conductor**
+
+The Verifier has accepted `3c8e37e8`. The Evaluator now reports a pass on 17 test quarters. The Conductor closes the stage at 07:09:16.
+
+![Both judges approve 3c8e37e8. The slowest request took 443.38 ms.](docs/media/fabrika-pass.png)
+
+See [FACTORY.md](FACTORY.md), section 5, for the timeline from [room.json](room.json).
+
+</details>
+
+## Band recordings
+
+**Exposure-10 · Submitted run**
+
+We sent one message to the Conductor. The last instruction tells the agents to proceed without waiting for human approval. [Full dispatch recording · 1:04](docs/media/run8-dispatch.mp4)
+
+[![The only human message in Exposure-10 is sent and the Conductor starts using a tool.](docs/media/run8-dispatch.gif)](docs/media/run8-dispatch.mp4)
+
+**Earlier development room · Four seats working at once**
+
+The Conductor, Verifier, Builder and Evaluator are active in parallel. This clip comes from a separate development run. [Full recording · 0:36](docs/media/dev-room-seats-working.mp4)
+
+[![Four Band activity rows showing concurrent tool calls and reasoning in the development room.](docs/media/dev-room-seats-working.gif)](docs/media/dev-room-seats-working.mp4)
+
+*Both previews are cropped and sped up. The links open the original recordings.*
 
 ## The dashboard
 
