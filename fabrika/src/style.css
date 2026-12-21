@@ -1002,6 +1002,34 @@ body.split{background:var(--fog)}
 #detail #activity .feedStream .feedLetter i:after{content:'＋';font:12px Sans}
 #detail #activity .feedStream .feedLetter[aria-expanded=true] i:after{content:'−'}
 #detail #taskMessage .letterText{font-size:14px}
+/* The last activity should fit above the clock when the inspector is at rest. */
+@media(min-width:801px){
+  #packagePreview[hidden]+#stationSheet:has(.sheet){height:100%}
+  #packagePreview[hidden]+#stationSheet .sheet{height:100%;display:flex;flex-direction:column}
+  #packagePreview[hidden]+#stationSheet .sheet>:not(#activity){flex:none}
+  #packagePreview[hidden]+#stationSheet #activity:not([hidden]){display:flex;flex-direction:column;min-height:150px;flex:1 1 auto}
+  #packagePreview[hidden]+#stationSheet #activity .feedStream{max-height:none;min-height:0}
+  #detail #activity>div:first-child{flex:none}
+  #detail .sheet .fact,#detail .sheet .delivered{padding:9px 0}
+  #detail .sheet .sheetActions{margin:7px 0 10px}
+  #detail .sheet .paperBody .wip{padding:7px 0}
+  #detail .sheet .ledgerRow,#detail .sheet .ledgerRow.wip{padding:6px 0;min-height:38px}
+}
+@media(min-width:801px) and (max-height:850px){
+  #detail{padding-block:10px 4px}
+  #packagePreview[hidden]+#stationSheet #activity:not([hidden]){min-height:142px}
+  #detail .sheet .paperBody>p{margin-bottom:4px}
+  #detail .sheet .paperBody .wip{padding:5px 0}
+  #detail .sheet .sheetActions{margin:4px 0}
+  #detail .sheet :is(#evidence,#requirements)>summary{padding-block:8px}
+  #detail .sheet .row:first-child{padding-bottom:7px}
+  #detail .sheet .ledgerRow,#detail .sheet .ledgerRow.wip{min-height:33px;padding-block:4px}
+  #app:has(#review:not([hidden])) #packagePreview[hidden]+#stationSheet #activity:not([hidden]){padding-block:6px 3px;margin-top:2px;min-height:123px}
+  #detail .sheet .reading{margin:4px 0}
+  #detail .sheet .reading .big{font-size:42px}
+  #detail .sheet .paperBody{padding-top:7px}
+  #ledger{padding-top:3px}
+}
 /* Screen-space labels stay attached during orbit, independent of zoom. */
 #art .drawing.turning #factory .machine .caption{opacity:1}
 #factory .machine .caption{translate:none}

@@ -11,7 +11,7 @@ tools = ['shell', 'read', 'edit', 'write', 'execute']
 # The export provides a shell command in the result, not the call. Only
 # project operation classes. The player reveals these after the result.
 actions = [
-    (r'handoff\.py\s+post\b', 'Post handoff'),
+    (r'handoff\.py\s+post\b', 'Post to room'),
     (r'\bwatch\.sh\b', 'Watch progress'),
     (r'\bgit\s+(?:-C\s+\S+\s+)?commit\b', 'Commit changes'),
     (r'\bgit\s+(?:-C\s+\S+\s+)?pull\b', 'Pull changes'),
